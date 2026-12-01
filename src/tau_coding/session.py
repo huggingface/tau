@@ -1574,12 +1574,14 @@ class CodingSession:
     def set_model(self, model: str) -> None:
         """Switch the active model for future turns and make it the default."""
         provider = self._active_provider_config()
+        selected_thinking = self._thinking_level
         if provider is not None:
             validate_provider_model(provider, model)
+            selected_thinking = self._thinking_level_for_model_selection(provider, model=model)
         self._harness.config.model = model
         self._inference_provider = _configured_inference_provider(provider, model)
         self._inference_provider_mode = _configured_inference_provider_mode(provider, model)
-        self._sync_thinking_level_to_active_model()
+        self._thinking_level = selected_thinking
         self._refresh_runtime_provider()
         self._sync_image_support()
         self._persist_default_model_choice()
@@ -1596,15 +1598,17 @@ class CodingSession:
     async def apply_startup_model_override(self, model: str) -> None:
         """Activate and persist an explicit startup model before the next turn."""
         provider = self._active_provider_config()
+        selected_thinking = self._thinking_level
         if provider is not None:
             validate_provider_model(provider, model)
+            selected_thinking = self._thinking_level_for_model_selection(provider, model=model)
         if self.model == model:
             return
 
         self._harness.config.model = model
         self._inference_provider = _configured_inference_provider(provider, model)
         self._inference_provider_mode = _configured_inference_provider_mode(provider, model)
-        self._sync_thinking_level_to_active_model()
+        self._thinking_level = selected_thinking
         self._refresh_runtime_provider()
         self._sync_image_support()
         entry = ModelChangeEntry(
@@ -1682,10 +1686,9 @@ class CodingSession:
                 selected_inference_mode = _configured_inference_provider_mode(
                     selected_config, choice.model
                 )
-                selected_thinking = _coerced_thinking_level(
+                selected_thinking = self._thinking_level_for_model_selection(
                     selected_config,
                     model=choice.model,
-                    current=self._thinking_level,
                 )
                 candidate = _create_runtime_provider(
                     selected_config,
@@ -2036,10 +2039,9 @@ class CodingSession:
         provider_config = self._provider_settings.get_provider(provider_name)
         if model not in provider_config.models:
             raise ProviderConfigError(f"Model is not configured: {provider_name}:{model}")
-        thinking_level = _coerced_thinking_level(
+        thinking_level = self._thinking_level_for_model_selection(
             provider_config,
             model=model,
-            current=self._thinking_level,
         )
         try:
             provider = _create_runtime_provider(
@@ -2188,6 +2190,28 @@ class CodingSession:
         resolved = resolve_startup_thinking_level(provider, self.model, cli_override=override)
         if resolved is not None:
             self._thinking_level = resolved
+
+    def _thinking_level_for_model_selection(
+        self,
+        provider: ProviderConfig,
+        *,
+        model: str,
+    ) -> ThinkingLevel:
+        """Resolve thinking before constructing a newly selected model runtime."""
+        levels = provider_thinking_levels(provider, model=model)
+        override = self._config.thinking_level_override
+        if override is not None:
+            resolved = resolve_startup_thinking_level(provider, model, cli_override=override)
+            assert resolved is not None
+            return resolved
+        remembered = provider.thinking_defaults.get(model)
+        if remembered in levels:
+            return remembered
+        return _coerced_thinking_level(
+            provider,
+            model=model,
+            current=self._thinking_level,
+        )
 
     def _sync_thinking_level_to_active_model(self) -> None:
         provider = self._active_provider_config()
