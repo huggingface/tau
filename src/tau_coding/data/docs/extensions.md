@@ -5,7 +5,7 @@ and process-local provider definitions; observe lifecycle events; intercept tool
 calls and results; show UI dialogs and sidebar sections; and customize message
 rendering.
 
-For Hugging Face-specific routing extensions, `set_inference_provider(<provider>)` selects a fixed route while `set_inference_provider(None)` restores recoverable automatic routing. Read both `context.inference_provider` (current route) and `context.inference_provider_mode` (`automatic` or `fixed`) when presenting route status.
+For Hugging Face-specific routing extensions, `set_inference_provider(<provider>)` selects a fixed route while `set_inference_provider(None)` restores non-sticky automatic routing. In fixed mode, `context.inference_provider` is the outbound route. In automatic mode, it is the last provider reported by Hugging Face, if any, and is diagnostic only. Always read it together with `context.inference_provider_mode` (`automatic` or `fixed`).
 
 Once a session is bound, `context.available_providers` returns the provider IDs
 Tau can currently call, and `context.available_model_choices` returns frozen
