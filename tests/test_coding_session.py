@@ -176,6 +176,9 @@ class HeaderObservingFakeProvider(FakeProvider):
         self._observer = observer
         self._route = route
 
+    def set_response_headers_observer(self, observer: object | None) -> None:
+        self._observer = observer
+
     def stream_response(
         self,
         *,
@@ -4830,9 +4833,136 @@ async def test_session_compacts_and_retries_once_after_context_overflow(
 
 
 @pytest.mark.anyio
-async def test_huggingface_session_pins_successful_automatic_route(
+async def test_huggingface_automatic_route_stays_bare_and_records_metadata(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    created: list[tuple[str | None, HeaderObservingFakeProvider]] = []
+
+    def create_provider(
+        provider_config: object,
+        *,
+        credential_store: FileCredentialStore | None = None,
+        model: str | None = None,
+        thinking_level: str | None = None,
+        inference_provider: str | None = None,
+        response_headers_observer: object | None = None,
+    ) -> HeaderObservingFakeProvider:
+        del provider_config, credential_store, model, thinking_level
+        provider = HeaderObservingFakeProvider(
+            [
+                [
+                    assistant_start(model="deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+                    assistant_done(
+                        message=AssistantMessage(
+                            content="First answer", response_provider="openrouter"
+                        )
+                    ),
+                ],
+                [
+                    assistant_start(model="deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+                    assistant_done(
+                        message=AssistantMessage(
+                            content="Second answer", response_provider="openrouter"
+                        )
+                    ),
+                ],
+            ],
+            response_headers_observer,
+            "openrouter",
+        )
+        created.append((inference_provider, provider))
+        return provider
+
+    monkeypatch.setattr(coding_session_module, "create_model_provider", create_provider)
+    provider_config = OpenAICompatibleProviderConfig(
+        name="huggingface", models=(model,), default_model=model
+    )
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    record = manager.create_session(
+        cwd=tmp_path,
+        model=model,
+        provider_name="huggingface",
+        title="Routing test",
+    )
+    storage = JsonlSessionStorage(record.path)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=None,
+            model=model,
+            system="You are Tau.",
+            storage=storage,
+            cwd=tmp_path,
+            session_id=record.id,
+            session_manager=manager,
+            provider_name="huggingface",
+            provider_settings=ProviderSettings(providers=(provider_config,)),
+            runtime_provider_config=provider_config,
+        )
+    )
+
+    await _collect_session_events(session.prompt("First"))
+    await _collect_session_events(session.prompt("Second"))
+
+    assert [route for route, _provider in created] == [None]
+    assert [call[0] for call in created[0][1].calls] == [model, model]
+    assert session.inference_provider == "openrouter"
+    assert session.inference_provider_mode == "automatic"
+    persisted = manager.get_session(record.id)
+    assert persisted is not None
+    assert persisted.inference_provider == "openrouter"
+    assert persisted.inference_provider_mode == "automatic"
+    assistants = [
+        entry.message
+        for entry in await storage.read_all()
+        if isinstance(entry, MessageEntry) and isinstance(entry.message, AssistantMessage)
+    ]
+    assert [message.response_provider for message in assistants] == [
+        "openrouter",
+        "openrouter",
+    ]
+
+
+@pytest.mark.anyio
+async def test_deferred_index_preserves_automatic_observation_mode(tmp_path: Path) -> None:
+    model = "moonshotai/Kimi-K3"
+    storage = JsonlSessionStorage(tmp_path / "session.jsonl")
+    provider = HeaderObservingFakeProvider([], None, "openrouter")
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    provider_config = OpenAICompatibleProviderConfig(
+        name="huggingface", models=(model,), default_model=model
+    )
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=provider,
+            model=model,
+            system="You are Tau.",
+            storage=storage,
+            cwd=tmp_path,
+            session_id="deferred-index",
+            session_manager=manager,
+            provider_name="huggingface",
+            provider_settings=ProviderSettings(providers=(provider_config,)),
+            runtime_provider_config=provider_config,
+            owns_initial_provider=True,
+            index_on_first_persist=True,
+        )
+    )
+
+    session._observe_response_headers({"x-inference-provider": "openrouter"})
+    await session._append_session_entry(MessageEntry(message=UserMessage(content="Continue")))
+
+    record = manager.get_session("deferred-index")
+    assert record is not None
+    assert record.inference_provider == "openrouter"
+    assert record.inference_provider_mode == "automatic"
+
+
+@pytest.mark.anyio
+async def test_huggingface_route_reset_clears_fixed_pin_without_learning_outbound_pin(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    model = "moonshotai/Kimi-K3"
     created: list[tuple[str | None, object | None]] = []
 
     def create_provider(
@@ -4844,69 +4974,53 @@ async def test_huggingface_session_pins_successful_automatic_route(
         inference_provider: str | None = None,
         response_headers_observer: object | None = None,
     ) -> SwitchableFakeProvider:
-        del credential_store, thinking_level
+        del credential_store, model, thinking_level
         created.append((inference_provider, response_headers_observer))
         return SwitchableFakeProvider(provider_config)
 
     monkeypatch.setattr(coding_session_module, "create_model_provider", create_provider)
     provider_config = OpenAICompatibleProviderConfig(
-        name="huggingface",
-        models=("zai-org/GLM-5.2",),
-        default_model="zai-org/GLM-5.2",
+        name="huggingface", models=(model,), default_model=model
     )
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     record = manager.create_session(
         cwd=tmp_path,
-        model="zai-org/GLM-5.2",
+        model=model,
         provider_name="huggingface",
+        inference_provider="deepinfra",
+        inference_provider_mode="fixed",
     )
     session = await CodingSession.load(
         CodingSessionConfig(
             provider=FakeProvider([]),
-            model="zai-org/GLM-5.2",
+            model=model,
             system="You are Tau.",
             storage=JsonlSessionStorage(record.path),
             cwd=tmp_path,
             session_id=record.id,
             session_manager=manager,
             provider_name="huggingface",
+            inference_provider="deepinfra",
+            inference_provider_mode="fixed",
             provider_settings=ProviderSettings(providers=(provider_config,)),
             runtime_provider_config=provider_config,
         )
     )
 
-    observer = created[0][1]
-    assert callable(observer)
-    original_touch_session = manager.touch_session
-    active_provider = session._harness.config.provider
-
-    def fail_touch_session(*args: object, **kwargs: object) -> None:
-        del args, kwargs
-        raise PermissionError("session index is read-only")
-
-    monkeypatch.setattr(manager, "touch_session", fail_touch_session)
-    with pytest.raises(PermissionError, match="session index is read-only"):
-        observer({"X-Inference-Provider": "deepinfra"})
-
-    assert session.inference_provider is None
-    assert session._harness.config.provider is active_provider
-
-    monkeypatch.setattr(manager, "touch_session", original_touch_session)
-    observer({"X-Inference-Provider": "deepinfra"})
-
-    assert session.inference_provider == "deepinfra"
-    assert session.inference_provider_mode == "automatic"
     assert created[-1][0] == "deepinfra"
-    assert manager.get_session(record.id).inference_provider == "deepinfra"  # type: ignore[union-attr]
+    assert session.set_inference_provider(None) == "automatic"
+    assert created[-1][0] is None
+    observer = created[-1][1]
+    assert callable(observer)
+    observer({"X-Inference-Provider": "openrouter"})
 
-    assert session.set_inference_provider("fireworks-ai") == "fireworks-ai"
-    assert session.inference_provider_mode == "fixed"
-    assert manager.get_session(record.id).inference_provider_mode == "fixed"  # type: ignore[union-attr]
-    assert session.set_inference_provider(None) == (
-        "automatic (will pin after the next successful response)"
-    )
+    assert session.inference_provider == "openrouter"
     assert session.inference_provider_mode == "automatic"
-    assert manager.get_session(record.id).inference_provider_mode == "automatic"  # type: ignore[union-attr]
+    assert [route for route, _observer in created] == ["deepinfra", None]
+    persisted = manager.get_session(record.id)
+    assert persisted is not None
+    assert persisted.inference_provider == "openrouter"
+    assert persisted.inference_provider_mode == "automatic"
 
 
 @pytest.mark.parametrize(
@@ -4927,10 +5041,7 @@ def test_huggingface_route_failover_requires_retryable_pre_output_error(
         content=content,
         stop_reason="error",
         diagnostics=[
-            AssistantMessageDiagnostic(
-                type="provider_error",
-                details={"status_code": status_code},
-            )
+            AssistantMessageDiagnostic(type="provider_error", details={"status_code": status_code})
         ],
     )
 
@@ -4938,11 +5049,18 @@ def test_huggingface_route_failover_requires_retryable_pre_output_error(
 
 
 @pytest.mark.anyio
-async def test_huggingface_automatic_pin_fails_over_and_repins(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    ("mode", "expected_outbound_route"),
+    [("automatic", None), ("fixed", "deepinfra")],
+)
+async def test_huggingface_core_resume_uses_only_fixed_route_on_first_request(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mode: str,
+    expected_outbound_route: str | None,
 ) -> None:
     model = "moonshotai/Kimi-K3"
-    created: list[tuple[str | None, FakeProvider]] = []
+    created: list[tuple[str, str | None]] = []
 
     def create_provider(
         provider_config: object,
@@ -4952,235 +5070,89 @@ async def test_huggingface_automatic_pin_fails_over_and_repins(
         thinking_level: str | None = None,
         inference_provider: str | None = None,
         response_headers_observer: object | None = None,
-    ) -> FakeProvider:
-        del provider_config, credential_store, model, thinking_level
-        if inference_provider == "deepinfra":
-            provider: FakeProvider = FakeProvider([[_provider_http_error(429)]])
-        elif inference_provider is None:
-            provider = HeaderObservingFakeProvider(
-                [
-                    [
-                        assistant_start(model="moonshotai/Kimi-K3"),
-                        assistant_done(message=AssistantMessage(content="Recovered")),
-                    ]
-                ],
-                response_headers_observer,
-                "baseten",
-            )
-        else:
-            provider = FakeProvider([])
-        created.append((inference_provider, provider))
-        return provider
-
-    monkeypatch.setattr(coding_session_module, "create_model_provider", create_provider)
-    provider_config = OpenAICompatibleProviderConfig(
-        name="huggingface",
-        models=(model,),
-        default_model=model,
-    )
-    tau_paths = TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents")
-    manager = SessionManager(tau_paths)
-    record = manager.create_session(
-        cwd=tmp_path,
-        model=model,
-        provider_name="huggingface",
-        inference_provider="deepinfra",
-        inference_provider_mode="automatic",
-        title="Failover test",
-    )
-    session = await CodingSession.load(
-        CodingSessionConfig(
-            provider=FakeProvider([]),
-            model=model,
-            system="You are Tau.",
-            storage=JsonlSessionStorage(record.path),
-            cwd=tmp_path,
-            session_id=record.id,
-            session_manager=manager,
-            provider_name="huggingface",
-            inference_provider="deepinfra",
-            inference_provider_mode="automatic",
-            provider_settings=ProviderSettings(providers=(provider_config,)),
-            runtime_provider_config=provider_config,
-            resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
-    )
-
-    events = await _collect_session_events(session.prompt("Continue the task"))
-
-    assert [route for route, _provider in created] == ["deepinfra", None, "baseten"]
-    assert session.inference_provider == "baseten"
-    assert session.inference_provider_mode == "automatic"
-    persisted = manager.get_session(record.id)
-    assert persisted is not None
-    assert persisted.inference_provider == "baseten"
-    assert persisted.inference_provider_mode == "automatic"
-    agent_ends = [event for event in events if getattr(event, "type", None) == "agent_end"]
-    assert [event.will_retry for event in agent_ends] == [True, False]
-    assert any(
-        getattr(event, "type", None) == "auto_retry_start"
-        and "deepinfra failed; rerouting automatically" in event.error_message
-        for event in events
-    )
-    retry_end = next(event for event in events if getattr(event, "type", None) == "auto_retry_end")
-    assert retry_end.success is True
-    assert any(
-        isinstance(event, MessageEndEvent)
-        and isinstance(event.message, AssistantMessage)
-        and event.message.text == "Recovered"
-        for event in events
-    )
-    automatic_provider = created[1][1]
-    assert [message.text for message in automatic_provider.calls[0][2]] == ["Continue the task"]
-    diagnostic = json.loads(tau_paths.agent_calls_log_path.read_text().splitlines()[-1])
-    assert diagnostic["kind"] == "route_failover"
-    assert diagnostic["route_failover"] == {
-        "from": "deepinfra",
-        "to": "baseten",
-        "success": True,
-    }
-
-
-@pytest.mark.anyio
-async def test_huggingface_automatic_failover_stops_after_one_failed_fallback(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    model = "moonshotai/Kimi-K3"
-    created: list[str | None] = []
-
-    def create_provider(
-        provider_config: object,
-        *,
-        credential_store: FileCredentialStore | None = None,
-        model: str | None = None,
-        thinking_level: str | None = None,
-        inference_provider: str | None = None,
-        response_headers_observer: object | None = None,
-    ) -> FakeProvider:
-        del provider_config, credential_store, model, thinking_level, response_headers_observer
-        created.append(inference_provider)
-        return FakeProvider(
-            [
-                [
-                    AssistantErrorEvent(
-                        reason="error",
-                        error=AssistantMessage(
-                            stop_reason="error",
-                            error_message="Rate limit exceeded",
-                            diagnostics=[
-                                AssistantMessageDiagnostic(
-                                    type="provider_error",
-                                    details={"status_code": 429},
-                                )
-                            ],
-                        ),
-                    )
-                ]
-            ]
-        )
-
-    monkeypatch.setattr(coding_session_module, "create_model_provider", create_provider)
-    provider_config = OpenAICompatibleProviderConfig(
-        name="huggingface",
-        models=(model,),
-        default_model=model,
-    )
-    session = await CodingSession.load(
-        CodingSessionConfig(
-            provider=FakeProvider([]),
-            model=model,
-            system="You are Tau.",
-            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
-            cwd=tmp_path,
-            provider_name="huggingface",
-            inference_provider="deepinfra",
-            inference_provider_mode="automatic",
-            provider_settings=ProviderSettings(providers=(provider_config,)),
-            runtime_provider_config=provider_config,
-            resource_paths=TauResourcePaths(
-                root=tmp_path / ".tau",
-                paths=TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"),
-            ),
-        )
-    )
-
-    events = await _collect_session_events(session.prompt("Continue the task"))
-
-    assert created == ["deepinfra", None]
-    assert session.inference_provider is None
-    assert session.inference_provider_mode == "automatic"
-    [retry_end] = [event for event in events if getattr(event, "type", None) == "auto_retry_end"]
-    assert retry_end.success is False
-    assert retry_end.final_error == "Rate limit exceeded"
-
-
-@pytest.mark.anyio
-async def test_huggingface_continue_uses_automatic_route_failover(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    model = "moonshotai/Kimi-K3"
-    created: list[str | None] = []
-
-    def create_provider(
-        provider_config: object,
-        *,
-        credential_store: FileCredentialStore | None = None,
-        model: str | None = None,
-        thinking_level: str | None = None,
-        inference_provider: str | None = None,
-        response_headers_observer: object | None = None,
-    ) -> FakeProvider:
-        del provider_config, credential_store, model, thinking_level, response_headers_observer
-        created.append(inference_provider)
-        if inference_provider == "deepinfra":
-            return FakeProvider([[_provider_http_error(429)]])
-        return FakeProvider(
+    ) -> HeaderObservingFakeProvider:
+        del credential_store, model, thinking_level
+        created.append((provider_config.name, inference_provider))  # type: ignore[attr-defined]
+        return HeaderObservingFakeProvider(
             [
                 [
                     assistant_start(model="moonshotai/Kimi-K3"),
-                    assistant_done(message=AssistantMessage(content="Recovered continuation")),
+                    assistant_done(message=AssistantMessage(content="Done")),
                 ]
-            ]
+            ],
+            response_headers_observer,
+            "openrouter",
         )
 
     monkeypatch.setattr(coding_session_module, "create_model_provider", create_provider)
-    provider_config = OpenAICompatibleProviderConfig(
-        name="huggingface",
-        models=(model,),
-        default_model=model,
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    source_cwd = tmp_path / "source"
+    target_cwd = tmp_path / "target"
+    source_cwd.mkdir()
+    target_cwd.mkdir()
+    source = manager.create_session(
+        cwd=source_cwd,
+        model="gpt-5",
+        provider_name="openai",
     )
-    storage = JsonlSessionStorage(tmp_path / "session.jsonl")
-    await storage.append(MessageEntry(message=UserMessage(content="Continue the task")))
+    target = manager.create_session(
+        cwd=target_cwd,
+        model=model,
+        provider_name="huggingface",
+        inference_provider="deepinfra",
+        inference_provider_mode=mode,  # type: ignore[arg-type]
+    )
+    target_storage = JsonlSessionStorage(target.path)
+    info = SessionInfoEntry(cwd=str(target_cwd))
+    await target_storage.append(info)
+    await target_storage.append(
+        ModelChangeEntry(parent_id=info.id, model=model, provider="huggingface")
+    )
+    settings = ProviderSettings(
+        default_provider="openai",
+        providers=(
+            OpenAICompatibleProviderConfig(
+                name="openai",
+                models=("gpt-5",),
+                default_model="gpt-5",
+            ),
+            OpenAICompatibleProviderConfig(
+                name="huggingface",
+                models=(model,),
+                default_model=model,
+            ),
+        ),
+    )
     session = await CodingSession.load(
         CodingSessionConfig(
             provider=FakeProvider([]),
-            model=model,
+            model="gpt-5",
             system="You are Tau.",
-            storage=storage,
-            cwd=tmp_path,
-            provider_name="huggingface",
-            inference_provider="deepinfra",
-            inference_provider_mode="automatic",
-            provider_settings=ProviderSettings(providers=(provider_config,)),
-            runtime_provider_config=provider_config,
-            resource_paths=TauResourcePaths(
-                root=tmp_path / ".tau",
-                paths=TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"),
-            ),
+            storage=JsonlSessionStorage(source.path),
+            cwd=source_cwd,
+            session_id=source.id,
+            session_manager=manager,
+            provider_name="openai",
+            provider_settings=settings,
+            runtime_provider_config=settings.get_provider("openai"),
         )
     )
+    created.clear()
 
-    events = await _collect_session_events(session.continue_())
+    await session.resume(target.id)
 
-    assert created == ["deepinfra", None]
-    assert any(
-        isinstance(event, MessageEndEvent)
-        and isinstance(event.message, AssistantMessage)
-        and event.message.text == "Recovered continuation"
-        for event in events
-    )
-    [retry_end] = [event for event in events if getattr(event, "type", None) == "auto_retry_end"]
-    assert retry_end.success is True
+    assert created == [("huggingface", expected_outbound_route)]
+    assert session.inference_provider == "deepinfra"
+    assert session.inference_provider_mode == mode
+
+    await _collect_session_events(session.prompt("Continue"))
+
+    expected_observation = "openrouter" if mode == "automatic" else "deepinfra"
+    assert session.inference_provider == expected_observation
+    persisted = manager.get_session(target.id)
+    assert persisted is not None
+    assert persisted.inference_provider == expected_observation
+    assert persisted.inference_provider_mode == mode
 
 
 @pytest.mark.anyio

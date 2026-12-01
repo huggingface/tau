@@ -1359,6 +1359,7 @@ async def test_openai_compatible_provider_streams_tool_calls() -> None:
 @pytest.mark.anyio
 async def test_openai_compatible_provider_reports_resolved_response_provider() -> None:
     attempts = 0
+    observed_headers: list[Mapping[str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal attempts
@@ -1393,6 +1394,7 @@ async def test_openai_compatible_provider_reports_resolved_response_provider() -
             ),
             client=client,
         )
+        provider.set_response_headers_observer(observed_headers.append)
         events = await _collect(
             provider.stream_response(
                 model="test-model",
@@ -1403,6 +1405,8 @@ async def test_openai_compatible_provider_reports_resolved_response_provider() -
         )
 
     assert attempts == 2
+    assert len(observed_headers) == 1
+    assert observed_headers[0]["x-inference-provider"] == "provider-after-failover"
     assert isinstance(events[0], AssistantStartEvent)
     assert events[0].partial.response_provider == "provider-after-failover"
     assert isinstance(events[-1], AssistantDoneEvent)
