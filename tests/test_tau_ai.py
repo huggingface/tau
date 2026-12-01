@@ -652,7 +652,10 @@ async def test_openrouter_provider_records_selected_backend_from_metadata_only_c
                 api_key="test-key",
                 base_url="https://openrouter.ai/api/v1",
                 provider_name="openrouter",
-                headers={"x-openrouter-metadata": "disabled"},
+                headers={
+                    "X-OpenRouter-Metadata": "enabled",
+                    "x-openrouter-metadata": "disabled",
+                },
             ),
             client=client,
         )

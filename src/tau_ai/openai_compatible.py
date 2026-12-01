@@ -420,9 +420,10 @@ class OpenAICompatibleProvider:
 
 
 def _set_header(headers: dict[str, str], name: str, value: str) -> None:
-    """Set one header without leaving a duplicate with different casing."""
-    existing = next((key for key in headers if key.casefold() == name.casefold()), None)
-    headers[existing or name] = value
+    """Set one canonical header without leaving duplicates with different casing."""
+    for key in [key for key in headers if key.casefold() == name.casefold()]:
+        del headers[key]
+    headers[name] = value
 
 
 def _selected_openrouter_providers(metadata: object) -> set[str]:
