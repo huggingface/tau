@@ -1362,6 +1362,100 @@ async def test_print_resume_does_not_apply_hf_route_to_explicit_non_hf_provider(
     assert lifecycle == ["provider_created", "session_run", "provider_closed"]
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("frontend", ["print", "rpc"])
+@pytest.mark.parametrize(
+    ("mode", "expected_outbound_route"),
+    [("automatic", None), ("fixed", "deepinfra")],
+)
+async def test_headless_huggingface_resume_uses_only_fixed_route(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    frontend: str,
+    mode: str,
+    expected_outbound_route: str | None,
+) -> None:
+    model = "moonshotai/Kimi-K3"
+    settings = ProviderSettings(
+        default_provider="huggingface",
+        providers=(
+            OpenAICompatibleProviderConfig(
+                name="huggingface",
+                models=(model,),
+                default_model=model,
+            ),
+        ),
+    )
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    record = manager.create_session(
+        cwd=tmp_path,
+        model=model,
+        provider_name="huggingface",
+        inference_provider="deepinfra",
+        inference_provider_mode=mode,  # type: ignore[arg-type]
+        session_id="hf-session",
+    )
+    create_calls: list[str | None] = []
+
+    class ClosableProvider(FakeProvider):
+        async def aclose(self) -> None:
+            return None
+
+    def create_provider(*args: object, **kwargs: object) -> ClosableProvider:
+        del args
+        create_calls.append(kwargs.get("inference_provider"))  # type: ignore[arg-type]
+        return ClosableProvider([])
+
+    monkeypatch.setattr(cli, "load_provider_settings", lambda: settings)
+    monkeypatch.setattr(cli, "create_model_provider", create_provider)
+
+    if frontend == "print":
+
+        async def inspect_print_mode(**kwargs: object) -> bool:
+            assert kwargs["inference_provider"] == "deepinfra"
+            assert kwargs["inference_provider_mode"] == mode
+            return True
+
+        monkeypatch.setattr(cli, "run_print_mode", inspect_print_mode)
+        ok = await cli.run_openai_print_mode(
+            "continue",
+            None,
+            tmp_path,
+            session_manager=manager,
+            resume_session_id=record.id,
+        )
+        assert ok is True
+    else:
+
+        class ExtensionRuntime:
+            def set_ui_bridge(self, bridge: object) -> None:
+                del bridge
+
+        class LoadedSession:
+            extension_runtime = ExtensionRuntime()
+
+        class FakeCodingSession:
+            @classmethod
+            async def load(cls, config: object) -> LoadedSession:
+                assert config.inference_provider == "deepinfra"  # type: ignore[attr-defined]
+                assert config.inference_provider_mode == mode  # type: ignore[attr-defined]
+                return LoadedSession()
+
+        class FakeServer:
+            def __init__(self, session: object) -> None:
+                assert isinstance(session, LoadedSession)
+
+            async def run(self) -> None:
+                return None
+
+        monkeypatch.setattr(cli, "SessionManager", lambda: manager)
+        monkeypatch.setattr(cli, "CodingSession", FakeCodingSession)
+        monkeypatch.setattr(cli, "RpcServer", FakeServer)
+        await cli.run_openai_rpc_mode(None, tmp_path, resume_session_id=record.id)
+
+    assert create_calls == [expected_outbound_route]
+
+
 def test_create_print_session_uses_requested_id_and_rejects_collision(tmp_path: Path) -> None:
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
 

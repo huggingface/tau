@@ -323,13 +323,12 @@ Provider preferences live in `~/.tau/providers.json`:
   Tau snapshots the selected suffix into new session metadata as a fixed route,
   retains it on resume, and sends only the suffixed wire model; ordinary model
   identity and catalog metadata remain unsuffixed. Without a preference, Tau
-  starts in automatic mode and records the `x-inference-provider` reported by
-  the first successful response as a sticky but recoverable route. After a
-  retryable pre-output HTTP failure exhausts provider-level retries, Tau clears
-  that automatic pin, retries the interrupted turn once through Hugging Face
-  automatic routing, and stores the successful replacement. Explicitly configured
-  routes never fail over. `/session` reports both mode and current route; changing
-  the active session route is available through the external
+  starts in automatic mode and sends the bare model ID on every request. It
+  records each response's `x-inference-provider` for diagnostics, and `/session`
+  labels the latest value as the last observed provider rather than a route.
+  Resuming an automatic session ignores routes saved by older sticky-routing
+  versions. Explicitly configured routes remain fixed. Changing the active
+  session route is available through the external
   [`tau-huggingface`](https://github.com/alejandro-ao/tau-huggingface) extension;
   clone it and launch Tau with `tau -e ./tau-huggingface`, then use `/hf route`.
   `timeout_seconds` defaults to `60` (> 0); `max_retries`

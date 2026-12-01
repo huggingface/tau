@@ -69,7 +69,7 @@ class FakeSession:
     def set_inference_provider(self, route: str | None) -> str:
         self.inference_provider = route
         self.inference_provider_mode = "fixed" if route is not None else "automatic"
-        return route or "automatic (will pin after the next successful response)"
+        return route or "automatic"
 
     def set_provider(self, provider_name: str) -> None:
         self.provider_name = provider_name
@@ -290,7 +290,7 @@ def test_session_command_distinguishes_automatic_and_fixed_huggingface_routes(
     fixed = create_default_command_registry().execute(session, "/session")
 
     assert automatic.message is not None
-    assert "Hugging Face inference provider: automatic (currently baseten)" in automatic.message
+    assert "Hugging Face inference provider: automatic (last observed baseten)" in automatic.message
     assert fixed.message is not None
     assert "Hugging Face inference provider: baseten (fixed)" in fixed.message
 
