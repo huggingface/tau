@@ -176,6 +176,9 @@ class HeaderObservingFakeProvider(FakeProvider):
         self._observer = observer
         self._route = route
 
+    def set_response_headers_observer(self, observer: object | None) -> None:
+        self._observer = observer
+
     def stream_response(
         self,
         *,
@@ -4885,7 +4888,7 @@ async def test_huggingface_automatic_route_stays_bare_and_records_metadata(
     storage = JsonlSessionStorage(record.path)
     session = await CodingSession.load(
         CodingSessionConfig(
-            provider=FakeProvider([]),
+            provider=None,
             model=model,
             system="You are Tau.",
             storage=storage,
@@ -4918,6 +4921,41 @@ async def test_huggingface_automatic_route_stays_bare_and_records_metadata(
         "openrouter",
         "openrouter",
     ]
+
+
+@pytest.mark.anyio
+async def test_deferred_index_preserves_automatic_observation_mode(tmp_path: Path) -> None:
+    model = "moonshotai/Kimi-K3"
+    storage = JsonlSessionStorage(tmp_path / "session.jsonl")
+    provider = HeaderObservingFakeProvider([], None, "openrouter")
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    provider_config = OpenAICompatibleProviderConfig(
+        name="huggingface", models=(model,), default_model=model
+    )
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=provider,
+            model=model,
+            system="You are Tau.",
+            storage=storage,
+            cwd=tmp_path,
+            session_id="deferred-index",
+            session_manager=manager,
+            provider_name="huggingface",
+            provider_settings=ProviderSettings(providers=(provider_config,)),
+            runtime_provider_config=provider_config,
+            owns_initial_provider=True,
+            index_on_first_persist=True,
+        )
+    )
+
+    session._observe_response_headers({"x-inference-provider": "openrouter"})
+    await session._append_session_entry(MessageEntry(message=UserMessage(content="Continue")))
+
+    record = manager.get_session("deferred-index")
+    assert record is not None
+    assert record.inference_provider == "openrouter"
+    assert record.inference_provider_mode == "automatic"
 
 
 @pytest.mark.anyio

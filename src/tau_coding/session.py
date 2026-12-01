@@ -127,6 +127,7 @@ from tau_coding.provider_config import (
 )
 from tau_coding.provider_runtime import (
     ClosableModelProvider,
+    attach_response_headers_observer,
     create_dynamic_model_provider,
     create_model_provider,
     outbound_huggingface_inference_provider,
@@ -470,6 +471,11 @@ class CodingSession:
         self._inference_provider_mode: InferenceProviderMode = config.inference_provider_mode or (
             "fixed" if config.inference_provider is not None else "automatic"
         )
+        if self._provider_name == "huggingface":
+            attach_response_headers_observer(
+                self._harness.config.provider,
+                self._observe_response_headers,
+            )
         self._provider_settings = config.provider_settings
         self._durable_provider_settings = config.provider_settings
         self._runtime_model_catalogs = dict(config.runtime_model_catalogs)
@@ -3872,6 +3878,7 @@ class CodingSession:
             model=self.model,
             provider_name=self.provider_name,
             inference_provider=self._inference_provider,
+            inference_provider_mode=self._inference_provider_mode,
             session_id=self._config.session_id,
         )
 

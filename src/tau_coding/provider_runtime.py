@@ -72,6 +72,16 @@ def outbound_huggingface_inference_provider(
     return inference_provider if mode == "fixed" else None
 
 
+def attach_response_headers_observer(
+    provider: ModelProvider,
+    observer: Callable[[Mapping[str, str]], None],
+) -> None:
+    """Attach a host observer when the runtime supports response headers."""
+    setter = getattr(provider, "set_response_headers_observer", None)
+    if callable(setter):
+        setter(observer)
+
+
 class ClosableModelProvider(ModelProvider, Protocol):
     """Runtime provider object Tau owns and can close."""
 

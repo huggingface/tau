@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import suppress
+from dataclasses import replace
 from json import JSONDecodeError, dumps, loads
 from typing import Any, Protocol
 
@@ -95,6 +96,13 @@ class OpenAICompatibleProvider:
         if self._client is not None and self._owns_client:
             await self._client.aclose()
             self._client = None
+
+    def set_response_headers_observer(
+        self,
+        observer: Callable[[Mapping[str, str]], None] | None,
+    ) -> None:
+        """Replace the host callback that observes completed response headers."""
+        self._config = replace(self._config, response_headers_observer=observer)
 
     def stream_response(
         self,
