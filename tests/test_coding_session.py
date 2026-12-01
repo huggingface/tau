@@ -5070,10 +5070,19 @@ async def test_huggingface_core_resume_uses_only_fixed_route_on_first_request(
         thinking_level: str | None = None,
         inference_provider: str | None = None,
         response_headers_observer: object | None = None,
-    ) -> SwitchableFakeProvider:
-        del credential_store, model, thinking_level, response_headers_observer
+    ) -> HeaderObservingFakeProvider:
+        del credential_store, model, thinking_level
         created.append((provider_config.name, inference_provider))  # type: ignore[attr-defined]
-        return SwitchableFakeProvider(provider_config)
+        return HeaderObservingFakeProvider(
+            [
+                [
+                    assistant_start(model="moonshotai/Kimi-K3"),
+                    assistant_done(message=AssistantMessage(content="Done")),
+                ]
+            ],
+            response_headers_observer,
+            "openrouter",
+        )
 
     monkeypatch.setattr(coding_session_module, "create_model_provider", create_provider)
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
@@ -5135,6 +5144,15 @@ async def test_huggingface_core_resume_uses_only_fixed_route_on_first_request(
     assert created == [("huggingface", expected_outbound_route)]
     assert session.inference_provider == "deepinfra"
     assert session.inference_provider_mode == mode
+
+    await _collect_session_events(session.prompt("Continue"))
+
+    expected_observation = "openrouter" if mode == "automatic" else "deepinfra"
+    assert session.inference_provider == expected_observation
+    persisted = manager.get_session(target.id)
+    assert persisted is not None
+    assert persisted.inference_provider == expected_observation
+    assert persisted.inference_provider_mode == mode
 
 
 @pytest.mark.anyio

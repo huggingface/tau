@@ -3096,6 +3096,11 @@ class CodingSession:
         self._provider_name = replacement._provider_name
         self._inference_provider = replacement._inference_provider
         self._inference_provider_mode = replacement._inference_provider_mode
+        if self._provider_name == "huggingface":
+            attach_response_headers_observer(
+                self._harness.config.provider,
+                self._observe_response_headers,
+            )
         self._provider_settings = replacement._provider_settings
         self._durable_provider_settings = replacement._durable_provider_settings
         self._runtime_model_catalogs = replacement._runtime_model_catalogs
