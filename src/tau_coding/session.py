@@ -129,6 +129,7 @@ from tau_coding.provider_runtime import (
     ClosableModelProvider,
     create_dynamic_model_provider,
     create_model_provider,
+    outbound_huggingface_inference_provider,
 )
 from tau_coding.reload import CodingReloadSummary, ReloadCategorySummary
 from tau_coding.resources import (
@@ -843,7 +844,7 @@ class CodingSession:
 
     @property
     def inference_provider(self) -> str | None:
-        """Return the pinned Hugging Face backing provider, if any."""
+        """Return the fixed HF route or automatic mode's last observed provider."""
         return self._inference_provider
 
     @property
@@ -1782,7 +1783,7 @@ class CodingSession:
             inference_provider_mode=mode,
         )
         self._activate_runtime_provider(provider, provider_config)
-        return normalized or "automatic (will pin after the next successful response)"
+        return normalized or "automatic"
 
     def set_model_choice(self, choice: ModelChoice) -> None:
         """Switch provider/model as one operation."""
@@ -2189,11 +2190,7 @@ class CodingSession:
             return
 
     def _observe_response_headers(self, headers: Mapping[str, str]) -> None:
-        if (
-            self.provider_name != "huggingface"
-            or self._inference_provider_mode != "automatic"
-            or self._inference_provider is not None
-        ):
+        if self.provider_name != "huggingface" or self._inference_provider_mode != "automatic":
             return
         route = next(
             (value for key, value in headers.items() if key.casefold() == "x-inference-provider"),
@@ -2205,12 +2202,8 @@ class CodingSession:
             route = validate_huggingface_inference_provider(route)
         except ProviderConfigError:
             return
-        provider, provider_config = self._build_runtime_provider(
-            inference_provider=route,
-        )
-        # Track staged providers immediately so a later index-write failure does
-        # not leak a provider-owned client. The active runtime remains unchanged.
-        self._owned_providers.append(provider)
+        if route == self._inference_provider:
+            return
         if self._config.session_manager is not None and self._config.session_id is not None:
             self._config.session_manager.touch_session(
                 self._config.session_id,
@@ -2220,13 +2213,14 @@ class CodingSession:
                 inference_provider_mode="automatic",
                 preserve_inference_provider=False,
             )
+        # Automatic observations are diagnostic state only. The active runtime
+        # remains unsuffixed so Hugging Face chooses a provider on every request.
         self._inference_provider = route
         self._config = replace(
             self._config,
             inference_provider=route,
             inference_provider_mode="automatic",
         )
-        self._activate_runtime_provider(provider, provider_config)
 
     def will_auto_retry(self, message: AssistantMessage) -> bool:
         """Return whether session orchestration will retry this assistant error."""
@@ -2241,7 +2235,11 @@ class CodingSession:
         return (
             self.provider_name == "huggingface"
             and self._inference_provider_mode == "automatic"
-            and self._inference_provider is not None
+            and outbound_huggingface_inference_provider(
+                self._inference_provider,
+                self._inference_provider_mode,
+            )
+            is not None
             and is_retryable_huggingface_route_error(message)
         )
 
@@ -2375,7 +2373,10 @@ class CodingSession:
         if self._runtime_provider_config is None:
             return
         provider, provider_config = self._build_runtime_provider(
-            inference_provider=self._inference_provider,
+            inference_provider=outbound_huggingface_inference_provider(
+                self._inference_provider,
+                self._inference_provider_mode,
+            ),
         )
         self._owned_providers.append(provider)
         self._activate_runtime_provider(provider, provider_config)
@@ -4681,7 +4682,10 @@ async def _prepare_provider_selection(
             selection.provider,
             credential_store=credential_store,
             model=selection.model,
-            inference_provider=inference_provider,
+            inference_provider=outbound_huggingface_inference_provider(
+                inference_provider,
+                inference_provider_mode,
+            ),
             thinking_level=resolve_startup_thinking_level(
                 selection.provider,
                 selection.model,
