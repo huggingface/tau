@@ -480,6 +480,7 @@ class CodingSession:
         self._preview_model: ModelChoice | None = None
         self._preview_thinking: ThinkingLevel | None = None
         self._preview_thinking_explicit = False
+        self._preview_thinking_choice: ModelChoice | None = None
         self._thinking_level = _state_thinking_level(
             state,
             default=_default_thinking_level_for_active_model(self),
@@ -1084,6 +1085,7 @@ class CodingSession:
         self._preview_model = None
         self._preview_thinking = None
         self._preview_thinking_explicit = False
+        self._preview_thinking_choice = None
         self._last_parent_id = target_id
 
         # Plain navigation is in-memory only. A summary above is the sole write,
@@ -1112,7 +1114,8 @@ class CodingSession:
     @property
     def thinking_level(self) -> ThinkingLevel:
         """Return the active thinking mode for future turns."""
-        if self._preview_thinking is not None:
+        choice = ModelChoice(self.provider_name, self.model)
+        if self._preview_thinking is not None and self._preview_thinking_choice == choice:
             return self._preview_thinking
         return self._thinking_level
 
@@ -1861,14 +1864,50 @@ class CodingSession:
             raise ProviderConfigError(
                 f"Model is not available: {choice.provider_name}:{choice.model}"
             )
+        previous_choice = ModelChoice(self.provider_name, self.model)
+        keep_explicit = (
+            self._preview_thinking_explicit
+            and self._preview_thinking_choice == choice
+            and choice == previous_choice
+        )
+        if not keep_explicit:
+            # A thinking choice belongs to the model that was selected when the
+            # user made it. Moving to another model restores that model's own
+            # preference instead of carrying the pending choice across pairs.
+            self._preview_thinking = None
+            self._preview_thinking_explicit = False
+            self._preview_thinking_choice = None
         self._preview_model = choice
         levels = self.available_thinking_levels
         if not levels:
             self._preview_thinking = "off"
             self._preview_thinking_explicit = False
-        elif self.thinking_level not in levels:
-            self._preview_thinking = levels[0]
-            self._preview_thinking_explicit = False
+            self._preview_thinking_choice = choice
+        elif not keep_explicit:
+            provider = self._selected_provider_config()
+            preferred = (
+                provider.thinking_defaults.get(choice.model)
+                if provider is not None and self._config.thinking_level_override is None
+                else None
+            )
+            selected = (
+                preferred
+                if preferred in levels
+                else (
+                    _coerced_thinking_level(
+                        provider,
+                        model=choice.model,
+                        current=self._thinking_level,
+                    )
+                    if provider is not None
+                    else self._thinking_level
+                )
+            )
+            if selected not in levels:
+                selected = levels[0]
+            if selected != self._thinking_level:
+                self._preview_thinking = selected
+                self._preview_thinking_choice = choice
         self._invalidate_runtime_model_limits()
 
     def preview_thinking_level(self, level: str) -> str:
@@ -1883,6 +1922,7 @@ class CodingSession:
             )
         self._preview_thinking = normalized
         self._preview_thinking_explicit = True
+        self._preview_thinking_choice = ModelChoice(self.provider_name, self.model)
         return f"Thinking mode: {normalized}"
 
     def preview_cycle_thinking_level(self) -> str:
@@ -1909,11 +1949,20 @@ class CodingSession:
         """Commit the final pending selection before the next accepted user turn."""
         choice, thinking = self._preview_model, self._preview_thinking
         thinking_explicit = self._preview_thinking_explicit
+        thinking_choice = self._preview_thinking_choice
+        target_choice = choice or ModelChoice(self._provider_name, self._harness.config.model)
+        if thinking_choice != target_choice:
+            thinking = None
+            thinking_explicit = False
         if choice is None and thinking is None:
+            self._preview_thinking = None
+            self._preview_thinking_explicit = False
+            self._preview_thinking_choice = None
             return
         self._preview_model = None
         self._preview_thinking = None
         self._preview_thinking_explicit = False
+        self._preview_thinking_choice = None
         try:
             if choice is not None:
                 # A committed interactive selection is an explicit user choice,
@@ -1943,6 +1992,7 @@ class CodingSession:
             self._preview_model = choice
             self._preview_thinking = thinking
             self._preview_thinking_explicit = thinking_explicit
+            self._preview_thinking_choice = thinking_choice
             raise
 
     def cycle_scoped_model(self, *, reverse: bool = False) -> ModelChoice:
@@ -2861,6 +2911,7 @@ class CodingSession:
                 auto_compact_token_threshold=self._auto_compact_token_threshold,
                 auto_compact_enabled=self._auto_compact_enabled,
                 thinking_level=self._thinking_level,
+                thinking_level_override=self._config.thinking_level_override,
                 shell_command_prefix=self._config.shell_command_prefix,
                 skills_enabled=self._config.skills_enabled,
                 allowed_tool_names=self._config.allowed_tool_names,
@@ -3079,6 +3130,7 @@ class CodingSession:
         self._preview_model = None
         self._preview_thinking = None
         self._preview_thinking_explicit = False
+        self._preview_thinking_choice = None
         # Detach the replacement's persistence listener so writes advance
         # this session's parent pointers, not the discarded replacement's.
         if replacement._persistence_unsubscribe is not None:

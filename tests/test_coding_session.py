@@ -6043,6 +6043,12 @@ async def test_committed_preview_thinking_survives_restart_but_unsent_preview_do
     unsent = await CodingSession.load(config("unsent", settings))
     unsent.preview_model_choice(ModelChoice("local", "llama"))
     assert unsent.preview_thinking_level("high") == "Thinking mode: high"
+    # The explicit level belongs to llama. Switching away before sending must
+    # restore qwen's preference rather than carrying or saving llama's choice.
+    unsent.preview_model_choice(ModelChoice("local", "qwen"))
+    assert unsent.thinking_level == "low"
+    unsent.preview_model_choice(ModelChoice("local", "llama"))
+    assert unsent.preview_thinking_level("high") == "Thinking mode: high"
     await unsent.aclose()
 
     unchanged = load_provider_settings(paths)
@@ -6065,6 +6071,23 @@ async def test_committed_preview_thinking_survives_restart_but_unsent_preview_do
     try:
         assert restarted.model == "llama"
         assert restarted.thinking_level == "high"
+
+        # Preferences are restored immediately when switching between models
+        # whose supported levels overlap.
+        restarted.preview_model_choice(ModelChoice("local", "qwen"))
+        assert restarted.thinking_level == "low"
+        await _collect_session_events(restarted.prompt("use qwen"))
+        restarted.preview_model_choice(ModelChoice("local", "llama"))
+        assert restarted.thinking_level == "high"
+        await _collect_session_events(restarted.prompt("use llama"))
+
+        # A pending explicit choice cannot leak onto a model switched through
+        # a non-preview API before the next prompt.
+        assert restarted.preview_thinking_level("off") == "Thinking mode: off"
+        await restarted.select_provider_model(ModelChoice("local", "qwen"), persist_default=False)
+        await _collect_session_events(restarted.prompt("do not leak llama's choice"))
+        unchanged_preferences = load_provider_settings(paths).get_provider("local")
+        assert unchanged_preferences.thinking_defaults == {"qwen": "low", "llama": "high"}
     finally:
         await restarted.aclose()
 
@@ -6446,6 +6469,56 @@ async def test_session_resume_preserves_shell_command_prefix(tmp_path: Path) -> 
     result = await session.run_terminal_command("greet", add_to_context=False)
 
     assert result.output == "resumed-alias"
+
+
+@pytest.mark.anyio
+async def test_session_resume_preserves_thinking_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    first_cwd = tmp_path / "first"
+    second_cwd = tmp_path / "second"
+    first_cwd.mkdir()
+    second_cwd.mkdir()
+    first_record = manager.create_session(
+        cwd=first_cwd, model="reasoner", provider_name="openai", title="First"
+    )
+    second_record = manager.create_session(
+        cwd=second_cwd, model="reasoner", provider_name="openai", title="Second"
+    )
+    provider_config = _thinking_override_provider_config(thinking_defaults={"reasoner": "low"})
+    settings = ProviderSettings(providers=(provider_config,))
+    second_storage = JsonlSessionStorage(second_record.path)
+    info = SessionInfoEntry(cwd=str(second_record.cwd))
+    model = ModelChangeEntry(parent_id=info.id, model="reasoner", provider="openai")
+    await second_storage.append(info)
+    await second_storage.append(model)
+    await second_storage.append(ThinkingLevelChangeEntry(parent_id=model.id, thinking_level="low"))
+
+    def create_provider(*args: object, **kwargs: object) -> ClosableFakeProvider:
+        del args, kwargs
+        return ClosableFakeProvider([])
+
+    monkeypatch.setattr(coding_session_module, "create_model_provider", create_provider)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="reasoner",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(first_record.path),
+            cwd=first_record.cwd,
+            session_id=first_record.id,
+            session_manager=manager,
+            provider_name="openai",
+            provider_settings=settings,
+            thinking_level_override="high",
+        )
+    )
+
+    await session.resume(second_record.id)
+
+    assert session.thinking_level == "high"
+    assert session._config.thinking_level_override == "high"
 
 
 @pytest.mark.anyio
