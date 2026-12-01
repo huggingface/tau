@@ -479,6 +479,7 @@ class CodingSession:
         self._auto_compact_enabled = config.auto_compact_enabled
         self._preview_model: ModelChoice | None = None
         self._preview_thinking: ThinkingLevel | None = None
+        self._preview_thinking_explicit = False
         self._thinking_level = _state_thinking_level(
             state,
             default=_default_thinking_level_for_active_model(self),
@@ -1082,6 +1083,7 @@ class CodingSession:
 
         self._preview_model = None
         self._preview_thinking = None
+        self._preview_thinking_explicit = False
         self._last_parent_id = target_id
 
         # Plain navigation is in-memory only. A summary above is the sole write,
@@ -1863,8 +1865,10 @@ class CodingSession:
         levels = self.available_thinking_levels
         if not levels:
             self._preview_thinking = "off"
+            self._preview_thinking_explicit = False
         elif self.thinking_level not in levels:
             self._preview_thinking = levels[0]
+            self._preview_thinking_explicit = False
         self._invalidate_runtime_model_limits()
 
     def preview_thinking_level(self, level: str) -> str:
@@ -1878,6 +1882,7 @@ class CodingSession:
                 f"Thinking mode {normalized} is not available. Available: {', '.join(levels)}"
             )
         self._preview_thinking = normalized
+        self._preview_thinking_explicit = True
         return f"Thinking mode: {normalized}"
 
     def preview_cycle_thinking_level(self) -> str:
@@ -1903,22 +1908,24 @@ class CodingSession:
     async def _commit_preview(self) -> None:
         """Commit the final pending selection before the next accepted user turn."""
         choice, thinking = self._preview_model, self._preview_thinking
+        thinking_explicit = self._preview_thinking_explicit
         if choice is None and thinking is None:
             return
         self._preview_model = None
         self._preview_thinking = None
+        self._preview_thinking_explicit = False
         try:
             if choice is not None:
                 # A committed interactive selection is an explicit user choice,
                 # so it also becomes the durable default provider model.
                 await self.select_provider_model(choice, persist_default=True)
-            if thinking is not None and thinking != self._state.thinking_level:
+            if thinking is not None:
                 if thinking == "off" and not self.available_thinking_levels:
                     # A non-reasoning model has no effort control to rebuild.
                     self._thinking_level = "off"
                 if thinking != self._thinking_level and self.available_thinking_levels:
                     await self.set_thinking_level(thinking, persist_preference=False)
-                elif thinking == self._thinking_level:
+                elif thinking == self._thinking_level and thinking != self._state.thinking_level:
                     # A model switch can clamp thinking before set_thinking_level
                     # runs. Record that effective change on the same branch.
                     entry = ThinkingLevelChangeEntry(
@@ -1930,9 +1937,12 @@ class CodingSession:
                     await self._extension_runtime.emit_event(
                         ThinkingLevelChangedEvent(level=thinking)
                     )
+                if thinking_explicit:
+                    self._persist_thinking_level_choice()
         except Exception:
             self._preview_model = choice
             self._preview_thinking = thinking
+            self._preview_thinking_explicit = thinking_explicit
             raise
 
     def cycle_scoped_model(self, *, reverse: bool = False) -> ModelChoice:
@@ -3068,6 +3078,7 @@ class CodingSession:
         self._harness = replacement._harness
         self._preview_model = None
         self._preview_thinking = None
+        self._preview_thinking_explicit = False
         # Detach the replacement's persistence listener so writes advance
         # this session's parent pointers, not the discarded replacement's.
         if replacement._persistence_unsubscribe is not None:

@@ -239,8 +239,10 @@ when you want to reduce what is sent to the model.
   with `/scoped-models` or by pressing `Space` on a model in the `/model` picker.
 - Model and thinking selections update the status display immediately. Tau records
   only the final selections when you send the next message, before that message
-  enters session history. Unsent selections disappear when you restart; cycling
-  does not change the default for future sessions. If the selected model cannot
+  enters session history. It then remembers the selected model and any explicitly
+  chosen thinking level for that provider/model pair. Unsent selections disappear
+  when you restart and leave saved defaults unchanged; automatic thinking
+  coercion during model preview is not remembered. If the selected model cannot
   be prepared, Tau reports an error instead of sending with the old model.
 - **`/theme`** switches between `tau-dark`, `tau-light`, `high-contrast`, and
   any custom themes you have installed. Each theme uses one shared selection
