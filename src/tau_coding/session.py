@@ -4763,16 +4763,31 @@ async def _prepare_provider_selection(
         selection.model,
         inference_provider,
     )
+    thinking_level = resolve_startup_thinking_level(
+        selection.provider,
+        selection.model,
+        preferred=config.thinking_level,
+        cli_override=config.thinking_level_override,
+    )
+    if (
+        config.thinking_level_override is None
+        and state.thinking_level is not None
+        and state.model == selection.model
+        and state.provider in {None, selection.provider.name}
+    ):
+        thinking_level = _coerced_thinking_level(
+            selection.provider,
+            model=selection.model,
+            current=normalize_thinking_level(state.thinking_level),
+            preferred=selection.provider.thinking_defaults.get(selection.model),
+        )
     try:
         runtime = _create_runtime_provider(
             selection.provider,
             credential_store=credential_store,
             model=selection.model,
             inference_provider=inference_provider,
-            thinking_level=resolve_startup_thinking_level(
-                selection.provider,
-                selection.model,
-            ),
+            thinking_level=thinking_level,
         )
     except RuntimeError as exc:
         raise ProviderConfigError(str(exc)) from exc

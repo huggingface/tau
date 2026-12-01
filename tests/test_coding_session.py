@@ -7555,6 +7555,134 @@ def _thinking_override_provider_config(  # noqa: D103
 
 
 @pytest.mark.anyio
+async def test_prepared_provider_uses_resumed_thinking_for_first_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+    provider_config = _thinking_override_provider_config(thinking_defaults={"reasoner": "low"})
+    storage = JsonlSessionStorage(tmp_path / "resumed.jsonl")
+    info = SessionInfoEntry(id="info", cwd=str(tmp_path))
+    model = ModelChangeEntry(
+        id="model",
+        parent_id=info.id,
+        provider="openai",
+        model="reasoner",
+    )
+    thinking = ThinkingLevelChangeEntry(
+        id="thinking",
+        parent_id=model.id,
+        thinking_level="high",
+    )
+    for entry in (
+        info,
+        model,
+        thinking,
+        LeafEntry(parent_id=thinking.id, entry_id=thinking.id),
+    ):
+        await storage.append(entry)
+
+    runtime = ClosableFakeProvider(
+        [
+            [
+                assistant_start(model="reasoner"),
+                assistant_done(message=AssistantMessage(content="ok")),
+            ]
+        ]
+    )
+    constructed: list[tuple[str | None, str | None, ClosableFakeProvider]] = []
+
+    def create_provider(*args: object, **kwargs: object) -> ClosableFakeProvider:
+        del args
+        model_name = kwargs.get("model")
+        thinking_level = kwargs.get("thinking_level")
+        assert model_name is None or isinstance(model_name, str)
+        assert thinking_level is None or isinstance(thinking_level, str)
+        constructed.append((model_name, thinking_level, runtime))
+        return runtime
+
+    monkeypatch.setattr(coding_session_module, "create_model_provider", create_provider)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=None,
+            model="reasoner",
+            system="You are Tau.",
+            storage=storage,
+            cwd=tmp_path,
+            provider_name="openai",
+            provider_settings=ProviderSettings(
+                default_provider="openai",
+                providers=(provider_config,),
+            ),
+        )
+    )
+    try:
+        assert session.thinking_level == "high"
+        assert constructed == [("reasoner", "high", runtime)]
+        assert session.provider is runtime
+
+        await _collect_session_events(session.prompt("use resumed thinking"))
+
+        assert len(runtime.calls) == 1
+        assert constructed == [("reasoner", "high", runtime)]
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_prepared_provider_uses_thinking_override_for_first_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+    provider_config = _thinking_override_provider_config(thinking_defaults={"reasoner": "low"})
+    runtime = ClosableFakeProvider(
+        [
+            [
+                assistant_start(model="reasoner"),
+                assistant_done(message=AssistantMessage(content="ok")),
+            ]
+        ]
+    )
+    constructed: list[tuple[str | None, str | None, ClosableFakeProvider]] = []
+
+    def create_provider(*args: object, **kwargs: object) -> ClosableFakeProvider:
+        del args
+        model_name = kwargs.get("model")
+        thinking_level = kwargs.get("thinking_level")
+        assert model_name is None or isinstance(model_name, str)
+        assert thinking_level is None or isinstance(thinking_level, str)
+        constructed.append((model_name, thinking_level, runtime))
+        return runtime
+
+    monkeypatch.setattr(coding_session_module, "create_model_provider", create_provider)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=None,
+            model="reasoner",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "override.jsonl"),
+            cwd=tmp_path,
+            provider_name="openai",
+            provider_settings=ProviderSettings(
+                default_provider="openai",
+                providers=(provider_config,),
+            ),
+            thinking_level_override="high",
+        )
+    )
+    try:
+        assert session.thinking_level == "high"
+        assert constructed == [("reasoner", "high", runtime)]
+        assert session.provider is runtime
+
+        await _collect_session_events(session.prompt("use override thinking"))
+
+        assert len(runtime.calls) == 1
+        assert constructed == [("reasoner", "high", runtime)]
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.anyio
 async def test_new_session_initial_thinking_respects_override(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
