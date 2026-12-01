@@ -315,8 +315,11 @@ Provider preferences live in `~/.tau/providers.json`:
 - `headers` is optional (string→string). For example, Hugging Face organization
   billing can be configured with `"headers": { "X-HF-Bill-To": "my-org" }` on
   the `huggingface` provider preference. `thinking_defaults` remembers the
-  preferred thinking level per model for new sessions; resumed sessions still use
-  their session history. The built-in `huggingface` preference also accepts
+  preferred thinking level per model for new sessions; Tau updates it when an
+  explicitly previewed thinking choice is committed by sending a message. Unsent
+  choices, model-driven compatibility coercions, and `--thinking` overrides do
+  not update it. Resumed sessions still use their session history. The built-in
+  `huggingface` preference also accepts
   `"inference_providers": { "zai-org/GLM-5.2": "deepinfra" }`. Each key must be
   a configured model and each value an explicit provider suffix advertised by
   Hugging Face—not the `fastest`, `cheapest`, or `preferred` routing policies.

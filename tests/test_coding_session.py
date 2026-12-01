@@ -5356,6 +5356,41 @@ async def test_startup_model_override_rebuilds_model_dependent_runtime_provider(
 
 
 @pytest.mark.anyio
+async def test_startup_model_override_rejects_model_without_cli_thinking_level(
+    tmp_path: Path,
+) -> None:
+    provider_config = OpenAICompatibleProviderConfig(
+        name="openai",
+        models=("reasoner", "plain"),
+        default_model="reasoner",
+        thinking_levels=("low", "high"),
+        thinking_models=("reasoner",),
+        thinking_default="low",
+        thinking_parameter="reasoning_effort",
+    )
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="reasoner",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+            provider_name="openai",
+            provider_settings=ProviderSettings(providers=(provider_config,)),
+            thinking_level_override="high",
+        )
+    )
+
+    with pytest.raises(
+        ProviderConfigError, match="Thinking modes are unavailable for openai:plain"
+    ):
+        await session.apply_startup_model_override("plain")
+
+    assert session.model == "reasoner"
+    assert session.thinking_level == "high"
+
+
+@pytest.mark.anyio
 async def test_session_switches_configured_provider(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -5969,6 +6004,211 @@ async def test_preview_selection_commit_persists_durable_default_model(
 
 
 @pytest.mark.anyio
+async def test_committed_preview_thinking_survives_restart_but_unsent_preview_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    paths = TauPaths(home=tmp_path / "tau-home", agents_home=tmp_path / "agents-home")
+    settings = ProviderSettings(
+        default_provider="local",
+        providers=(
+            OpenAICompatibleProviderConfig(
+                name="local",
+                api_key_env="LOCAL_API_KEY",
+                credential_name=None,
+                models=("qwen", "llama"),
+                default_model="qwen",
+                thinking_levels=("off", "low", "high"),
+                thinking_models=("qwen", "llama"),
+                thinking_default="low",
+                thinking_parameter="reasoning_effort",
+                thinking_defaults={"qwen": "low"},
+            ),
+        ),
+    )
+    save_provider_settings(settings, paths)
+
+    def config(name: str, current: ProviderSettings) -> CodingSessionConfig:
+        provider = current.get_provider(current.default_provider)
+        return CodingSessionConfig(
+            provider=FakeProvider([]),
+            model=provider.default_model,
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / f"{name}.jsonl"),
+            cwd=tmp_path,
+            provider_name=current.default_provider,
+            provider_settings=current,
+            resource_paths=TauResourcePaths(root=paths.home, paths=paths),
+        )
+
+    def create_provider(*args: object, **kwargs: object) -> ClosableFakeProvider:
+        del args, kwargs
+        return ClosableFakeProvider([])
+
+    monkeypatch.setattr(coding_session_module, "create_model_provider", create_provider)
+
+    unsent = await CodingSession.load(config("unsent", settings))
+    unsent.preview_model_choice(ModelChoice("local", "llama"))
+    assert unsent.preview_thinking_level("high") == "Thinking mode: high"
+    # The explicit level belongs to llama. Switching away before sending must
+    # restore qwen's preference rather than carrying or saving llama's choice.
+    unsent.preview_model_choice(ModelChoice("local", "qwen"))
+    assert unsent.thinking_level == "low"
+    unsent.preview_model_choice(ModelChoice("local", "llama"))
+    assert unsent.preview_thinking_level("high") == "Thinking mode: high"
+    await unsent.aclose()
+
+    unchanged = load_provider_settings(paths)
+    unchanged_provider = unchanged.get_provider("local")
+    assert unchanged_provider.default_model == "qwen"
+    assert unchanged_provider.thinking_defaults == {"qwen": "low"}
+
+    committed = await CodingSession.load(config("committed", unchanged))
+    committed.preview_model_choice(ModelChoice("local", "llama"))
+    assert committed.preview_thinking_level("high") == "Thinking mode: high"
+    await _collect_session_events(committed.prompt("remember this selection"))
+    await committed.aclose()
+
+    saved = load_provider_settings(paths)
+    saved_provider = saved.get_provider("local")
+    assert saved_provider.default_model == "llama"
+    assert saved_provider.thinking_defaults == {"qwen": "low", "llama": "high"}
+
+    restarted = await CodingSession.load(config("restarted", saved))
+    try:
+        assert restarted.model == "llama"
+        assert restarted.thinking_level == "high"
+
+        # Preferences are restored immediately when switching between models
+        # whose supported levels overlap.
+        restarted.preview_model_choice(ModelChoice("local", "qwen"))
+        assert restarted.thinking_level == "low"
+        await _collect_session_events(restarted.prompt("use qwen"))
+        restarted.preview_model_choice(ModelChoice("local", "llama"))
+        assert restarted.thinking_level == "high"
+        await _collect_session_events(restarted.prompt("use llama"))
+
+        # A pending explicit choice cannot leak onto a model switched through
+        # a non-preview API before the next prompt.
+        assert restarted.preview_thinking_level("off") == "Thinking mode: off"
+        await restarted.select_provider_model(ModelChoice("local", "qwen"), persist_default=False)
+        await _collect_session_events(restarted.prompt("do not leak llama's choice"))
+        unchanged_preferences = load_provider_settings(paths).get_provider("local")
+        assert unchanged_preferences.thinking_defaults == {"qwen": "low", "llama": "high"}
+    finally:
+        await restarted.aclose()
+
+
+@pytest.mark.anyio
+async def test_model_switch_constructs_request_provider_with_remembered_thinking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    provider_config = OpenAICompatibleProviderConfig(
+        name="local",
+        api_key_env="LOCAL_API_KEY",
+        credential_name=None,
+        models=("model-a", "model-b"),
+        default_model="model-a",
+        thinking_levels=("low", "high"),
+        thinking_models=("model-a", "model-b"),
+        thinking_default="low",
+        thinking_parameter="reasoning_effort",
+        thinking_defaults={"model-a": "low", "model-b": "high"},
+    )
+    paths = TauPaths(home=tmp_path / "tau-home", agents_home=tmp_path / "agents-home")
+    settings = ProviderSettings(providers=(provider_config,))
+    save_provider_settings(settings, paths)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="model-a",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "runtime-thinking.jsonl"),
+            cwd=tmp_path,
+            provider_name="local",
+            provider_settings=settings,
+            resource_paths=TauResourcePaths(root=paths.home, paths=paths),
+        )
+    )
+    constructed: list[tuple[str, str | None, ClosableFakeProvider]] = []
+
+    def create_provider(*args: object, **kwargs: object) -> ClosableFakeProvider:
+        del args
+        model = str(kwargs["model"])
+        runtime = ClosableFakeProvider(
+            [[assistant_start(model=model), assistant_done(message=AssistantMessage(content="ok"))]]
+        )
+        thinking_level = kwargs.get("thinking_level")
+        assert thinking_level is None or isinstance(thinking_level, str)
+        constructed.append((model, thinking_level, runtime))
+        return runtime
+
+    monkeypatch.setattr(coding_session_module, "create_model_provider", create_provider)
+    try:
+        session.preview_model_choice(ModelChoice("local", "model-b"))
+        assert session.thinking_level == "high"
+        assert constructed == []
+
+        await _collect_session_events(session.prompt("use remembered thinking"))
+        assert [(model, level) for model, level, _runtime in constructed] == [("model-b", "high")]
+        assert len(constructed[0][2].calls) == 1
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_model_preview_thinking_coercion_does_not_save_a_preference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    paths = TauPaths(home=tmp_path / "tau-home", agents_home=tmp_path / "agents-home")
+    settings = ProviderSettings(
+        default_provider="local",
+        providers=(
+            OpenAICompatibleProviderConfig(
+                name="local",
+                api_key_env="LOCAL_API_KEY",
+                credential_name=None,
+                models=("reasoner", "plain"),
+                default_model="reasoner",
+                thinking_levels=("off", "high"),
+                thinking_models=("reasoner",),
+                thinking_default="off",
+                thinking_parameter="reasoning_effort",
+                thinking_defaults={"reasoner": "high"},
+            ),
+        ),
+    )
+    save_provider_settings(settings, paths)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="reasoner",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "coerced.jsonl"),
+            cwd=tmp_path,
+            provider_name="local",
+            provider_settings=settings,
+            resource_paths=TauResourcePaths(root=paths.home, paths=paths),
+        )
+    )
+
+    def create_provider(*args: object, **kwargs: object) -> ClosableFakeProvider:
+        del args, kwargs
+        return ClosableFakeProvider([])
+
+    monkeypatch.setattr(coding_session_module, "create_model_provider", create_provider)
+    session.preview_model_choice(ModelChoice("local", "plain"))
+    assert session.thinking_level == "off"
+    await _collect_session_events(session.prompt("use the plain model"))
+
+    saved = load_provider_settings(paths).get_provider("local")
+    assert saved.default_model == "plain"
+    assert saved.thinking_defaults == {"reasoner": "high"}
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("active_model", "target_provider", "target_model"),
     [
@@ -6294,6 +6534,59 @@ async def test_session_resume_preserves_shell_command_prefix(tmp_path: Path) -> 
     result = await session.run_terminal_command("greet", add_to_context=False)
 
     assert result.output == "resumed-alias"
+
+
+@pytest.mark.anyio
+async def test_session_resume_preserves_thinking_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    first_cwd = tmp_path / "first"
+    second_cwd = tmp_path / "second"
+    first_cwd.mkdir()
+    second_cwd.mkdir()
+    first_record = manager.create_session(
+        cwd=first_cwd, model="reasoner", provider_name="openai", title="First"
+    )
+    second_record = manager.create_session(
+        cwd=second_cwd, model="reasoner", provider_name="openai", title="Second"
+    )
+    provider_config = _thinking_override_provider_config(thinking_defaults={"reasoner": "low"})
+    settings = ProviderSettings(providers=(provider_config,))
+    second_storage = JsonlSessionStorage(second_record.path)
+    info = SessionInfoEntry(cwd=str(second_record.cwd))
+    model = ModelChangeEntry(parent_id=info.id, model="reasoner", provider="openai")
+    await second_storage.append(info)
+    await second_storage.append(model)
+    await second_storage.append(ThinkingLevelChangeEntry(parent_id=model.id, thinking_level="low"))
+    constructed_thinking: list[object] = []
+
+    def create_provider(*args: object, **kwargs: object) -> ClosableFakeProvider:
+        del args
+        constructed_thinking.append(kwargs.get("thinking_level"))
+        return ClosableFakeProvider([])
+
+    monkeypatch.setattr(coding_session_module, "create_model_provider", create_provider)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="reasoner",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(first_record.path),
+            cwd=first_record.cwd,
+            session_id=first_record.id,
+            session_manager=manager,
+            provider_name="openai",
+            provider_settings=settings,
+            thinking_level_override="high",
+        )
+    )
+
+    await session.resume(second_record.id)
+
+    assert session.thinking_level == "high"
+    assert session._config.thinking_level_override == "high"
+    assert constructed_thinking[-1] == "high"
 
 
 @pytest.mark.anyio
@@ -7234,6 +7527,134 @@ def _thinking_override_provider_config(  # noqa: D103
 
 
 @pytest.mark.anyio
+async def test_prepared_provider_uses_resumed_thinking_for_first_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+    provider_config = _thinking_override_provider_config(thinking_defaults={"reasoner": "low"})
+    storage = JsonlSessionStorage(tmp_path / "resumed.jsonl")
+    info = SessionInfoEntry(id="info", cwd=str(tmp_path))
+    model = ModelChangeEntry(
+        id="model",
+        parent_id=info.id,
+        provider="openai",
+        model="reasoner",
+    )
+    thinking = ThinkingLevelChangeEntry(
+        id="thinking",
+        parent_id=model.id,
+        thinking_level="high",
+    )
+    for entry in (
+        info,
+        model,
+        thinking,
+        LeafEntry(parent_id=thinking.id, entry_id=thinking.id),
+    ):
+        await storage.append(entry)
+
+    runtime = ClosableFakeProvider(
+        [
+            [
+                assistant_start(model="reasoner"),
+                assistant_done(message=AssistantMessage(content="ok")),
+            ]
+        ]
+    )
+    constructed: list[tuple[str | None, str | None, ClosableFakeProvider]] = []
+
+    def create_provider(*args: object, **kwargs: object) -> ClosableFakeProvider:
+        del args
+        model_name = kwargs.get("model")
+        thinking_level = kwargs.get("thinking_level")
+        assert model_name is None or isinstance(model_name, str)
+        assert thinking_level is None or isinstance(thinking_level, str)
+        constructed.append((model_name, thinking_level, runtime))
+        return runtime
+
+    monkeypatch.setattr(coding_session_module, "create_model_provider", create_provider)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=None,
+            model="reasoner",
+            system="You are Tau.",
+            storage=storage,
+            cwd=tmp_path,
+            provider_name="openai",
+            provider_settings=ProviderSettings(
+                default_provider="openai",
+                providers=(provider_config,),
+            ),
+        )
+    )
+    try:
+        assert session.thinking_level == "high"
+        assert constructed == [("reasoner", "high", runtime)]
+        assert session.provider is runtime
+
+        await _collect_session_events(session.prompt("use resumed thinking"))
+
+        assert len(runtime.calls) == 1
+        assert constructed == [("reasoner", "high", runtime)]
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_prepared_provider_uses_thinking_override_for_first_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+    provider_config = _thinking_override_provider_config(thinking_defaults={"reasoner": "low"})
+    runtime = ClosableFakeProvider(
+        [
+            [
+                assistant_start(model="reasoner"),
+                assistant_done(message=AssistantMessage(content="ok")),
+            ]
+        ]
+    )
+    constructed: list[tuple[str | None, str | None, ClosableFakeProvider]] = []
+
+    def create_provider(*args: object, **kwargs: object) -> ClosableFakeProvider:
+        del args
+        model_name = kwargs.get("model")
+        thinking_level = kwargs.get("thinking_level")
+        assert model_name is None or isinstance(model_name, str)
+        assert thinking_level is None or isinstance(thinking_level, str)
+        constructed.append((model_name, thinking_level, runtime))
+        return runtime
+
+    monkeypatch.setattr(coding_session_module, "create_model_provider", create_provider)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=None,
+            model="reasoner",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "override.jsonl"),
+            cwd=tmp_path,
+            provider_name="openai",
+            provider_settings=ProviderSettings(
+                default_provider="openai",
+                providers=(provider_config,),
+            ),
+            thinking_level_override="high",
+        )
+    )
+    try:
+        assert session.thinking_level == "high"
+        assert constructed == [("reasoner", "high", runtime)]
+        assert session.provider is runtime
+
+        await _collect_session_events(session.prompt("use override thinking"))
+
+        assert len(runtime.calls) == 1
+        assert constructed == [("reasoner", "high", runtime)]
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.anyio
 async def test_new_session_initial_thinking_respects_override(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -7258,6 +7679,43 @@ async def test_new_session_initial_thinking_respects_override(
     entries = await JsonlSessionStorage(tmp_path / "session.jsonl").read_all()
     thinking_entries = [entry for entry in entries if entry.type == "thinking_level_change"]
     assert thinking_entries[0].thinking_level == "high"
+
+
+@pytest.mark.anyio
+async def test_thinking_override_does_not_change_default_without_explicit_selection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+    paths = TauPaths(home=tmp_path / ".tau")
+    provider_config = _thinking_override_provider_config(thinking_defaults={"reasoner": "low"})
+    settings = ProviderSettings(providers=(provider_config,))
+    save_provider_settings(settings, paths)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="reasoner",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+            provider_name="openai",
+            provider_settings=settings,
+            thinking_level_override="high",
+            resource_paths=TauResourcePaths(root=paths.home, paths=paths),
+        )
+    )
+
+    await _collect_session_events(session.prompt("do not save the override"))
+    assert load_provider_settings(paths).get_provider("openai").thinking_defaults == {
+        "reasoner": "low"
+    }
+
+    # An explicit same-as-effective choice is user intent, even though the
+    # one-run override already made this the active level.
+    assert session.preview_thinking_level("high") == "Thinking mode: high"
+    await _collect_session_events(session.prompt("save my explicit choice"))
+    assert load_provider_settings(paths).get_provider("openai").thinking_defaults == {
+        "reasoner": "high"
+    }
 
 
 @pytest.mark.anyio

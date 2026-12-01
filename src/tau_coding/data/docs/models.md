@@ -95,12 +95,14 @@ Provider/model selection precedence is explicit CLI selection, the resumed
 transcript's provider-aware model entry, the session record for legacy sessions,
 a durable default, and then a usable durable provider. A model chosen in the
 interactive `/model` picker is previewed until the next message, then committed
-and saved as the durable default provider model in `~/.tau/providers.json`;
-explicit CLI `--model` startup remains per-invocation and does not update the
-durable default. Dynamic local providers are selected only by explicit startup, a
-resumed local session, or an in-session `/model`/`/local` action. The old
-`llama-cpp` catalog provider is not migrated; configure the built-in `llama.cpp`
-layer separately through `/local`.
+and saved as the durable default provider model in `~/.tau/providers.json`.
+An explicitly selected thinking level is committed at the same boundary and
+remembered for that provider/model pair; model-driven compatibility coercions
+are not saved. Explicit CLI `--model` and `--thinking` startup remain
+per-invocation and do not update durable defaults. Dynamic local providers are
+selected only by explicit startup, a resumed local session, or an in-session
+`/model`/`/local` action. The old `llama-cpp` catalog provider is not migrated;
+configure the built-in `llama.cpp` layer separately through `/local`.
 
 ## Hugging Face routing
 
