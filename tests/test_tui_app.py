@@ -11634,6 +11634,59 @@ async def test_tui_resume_refreshes_context_after_session_swap() -> None:
 
 
 @pytest.mark.anyio
+async def test_tui_resume_updates_cwd_before_restoring_relative_skill_read(
+    tmp_path: Path,
+) -> None:
+    source_cwd = tmp_path / "source"
+    destination_cwd = tmp_path / "destination"
+    source_cwd.mkdir()
+    destination_cwd.mkdir()
+    skill_path = destination_cwd / ".agents" / "skills" / "review" / "SKILL.md"
+
+    class CrossProjectSession(FakeSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cwd = source_cwd
+            self.skills = ()
+
+        async def resume(self, session_id: str) -> str:
+            self.cwd = destination_cwd
+            self.skills = (Skill(name="review", path=skill_path, content="# Review"),)
+            self.messages = (
+                AssistantMessage(
+                    content=assistant_content(
+                        "Reading skill.",
+                        [
+                            ToolCall(
+                                id="call-1",
+                                name="read",
+                                arguments={"path": ".agents/skills/review/SKILL.md"},
+                            )
+                        ],
+                    )
+                ),
+                ToolResultMessage(
+                    tool_call_id="call-1",
+                    tool_name="read",
+                    content=[TextContent(text="# Review")],
+                ),
+            )
+            return f"Resumed session: {session_id}"
+
+    app = TauTuiApp(CrossProjectSession())
+    app._refresh = lambda: None  # type: ignore[method-assign]
+    app._notify = lambda *args, **kwargs: None  # type: ignore[method-assign]
+
+    await app._resume_session("destination-session")
+
+    assert app.state.cwd == destination_cwd
+    assert [(item.role, item.text) for item in app.state.items] == [
+        ("assistant", "Reading skill."),
+        ("skill", "Loading skill: review"),
+    ]
+
+
+@pytest.mark.anyio
 async def test_tui_app_shows_startup_update_notice_first_in_bright_yellow() -> None:
     session = FakeSession(messages=[UserMessage(content="Earlier prompt")])
     app = TauTuiApp(
