@@ -1,5 +1,18 @@
 [
   {
+    "version": "0.4.13",
+    "date": "2026-12-02",
+    "sections": {
+      "Changed": [
+        "Remember thinking levels per provider and model, and restore them when switching models.",
+        "Record the backend selected by OpenRouter in session usage exports without changing routing."
+      ],
+      "Fixed": [
+        "Keep Hugging Face automatic routing enabled after a response instead of pinning subsequent requests to the selected backend."
+      ]
+    }
+  },
+  {
     "version": "0.4.12",
     "date": "2026-11-21",
     "sections": {
