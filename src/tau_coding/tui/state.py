@@ -741,7 +741,7 @@ class TuiState:
         path = _string_argument(tool_call.arguments, "path")
         if path is None:
             return None
-        return self._skill_names_by_resolved_path().get(_normalized_path(path))
+        return self._skill_names_by_resolved_path().get(_normalized_read_path(path, self.cwd))
 
     def _skill_names_by_resolved_path(self) -> dict[Path, str]:
         # Restoring a long session classifies every read call; resolving each
@@ -916,6 +916,13 @@ def _string_argument(arguments: dict[str, JSONValue], key: str) -> str | None:
 
 def _normalized_path(path: str | Path) -> Path:
     return Path(path).expanduser().resolve(strict=False)
+
+
+def _normalized_read_path(path: str | Path, cwd: Path | None) -> Path:
+    candidate = Path(path).expanduser()
+    if cwd is not None and not candidate.is_absolute():
+        candidate = cwd / candidate
+    return _normalized_path(candidate)
 
 
 def _display_tool_path(path: str, cwd: Path | None) -> str:
