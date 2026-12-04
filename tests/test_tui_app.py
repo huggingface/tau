@@ -979,7 +979,7 @@ def test_session_sidebar_brand_includes_current_version() -> None:
 
     console.print(_sidebar_brand(theme=TAU_DARK_THEME))
 
-    assert "τ = 2π  0.4.11" in console.export_text()
+    assert "τ = 2π  0.4.13" in console.export_text()
 
 
 def test_session_sidebar_uses_prominent_title_and_accented_section_headers() -> None:
@@ -11867,7 +11867,15 @@ async def test_tui_app_runs_initial_prompt() -> None:
     assert any(item.role == "user" and item.text == "explain this repo" for item in app.state.items)
 
 
-def test_huggingface_startup_route_prefers_resumed_session_pin(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("mode", "expected_outbound_route"),
+    [("automatic", None), ("fixed", "fireworks-ai")],
+)
+def test_huggingface_tui_resume_uses_only_fixed_route(
+    tmp_path: Path,
+    mode: str,
+    expected_outbound_route: str | None,
+) -> None:
     provider = OpenAICompatibleProviderConfig(
         name="huggingface",
         models=("zai-org/GLM-5.2",),
@@ -11885,9 +11893,18 @@ def test_huggingface_startup_route_prefers_resumed_session_pin(tmp_path: Path) -
         updated_at=1.0,
         provider_name="huggingface",
         inference_provider="fireworks-ai",
+        inference_provider_mode=mode,  # type: ignore[arg-type]
     )
 
-    assert tui_app._startup_inference_provider(selection, record) == "fireworks-ai"
+    observed = tui_app._startup_inference_provider(selection, record)
+    observed_mode = tui_app._startup_inference_provider_mode(selection, record)
+
+    assert observed == "fireworks-ai"
+    assert observed_mode == mode
+    assert (
+        tui_app.outbound_huggingface_inference_provider(observed, observed_mode)
+        == expected_outbound_route
+    )
     assert tui_app._startup_inference_provider(selection, None) == "deepinfra"
 
 

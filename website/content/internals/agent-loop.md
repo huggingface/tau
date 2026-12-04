@@ -143,7 +143,9 @@ effective output-speed and TTFT statistics.
 Its `provider` field names Tau's configured provider. When a gateway reports a
 more specific backend, `response_provider` records the backend that served that
 request. For example, Hugging Face responses expose the selected Inference
-Provider there while `provider` remains `huggingface`.
+Provider there while `provider` remains `huggingface`. OpenRouter streaming chat
+responses similarly preserve a clearly selected backend while `provider` remains
+`openrouter`; missing or ambiguous routing metadata leaves the backend unset.
 
 Because the contract is *events*, a frontend's job is reduced to: send a prompt,
 consume the stream, draw what you see.

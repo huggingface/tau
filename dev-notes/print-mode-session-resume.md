@@ -13,8 +13,10 @@ indexed record, then print mode opens its append-only JSONL transcript and loads
 it through `CodingSession`. The reusable `tau_agent` layer remains unaware of CLI
 flags and Tau's home-directory layout.
 
-A resumed run uses the record's cwd, model, provider, inference-provider routing,
-and active conversation branch. Explicit `--provider` or `--model` options still
+A resumed run uses the record's cwd, model, provider, and active conversation
+branch. Fixed Hugging Face inference-provider routes survive resume; automatic
+records retain their last-observed provider only as diagnostics and send the bare
+model ID. Explicit `--provider` or `--model` options still
 override saved selection for that run. New print sessions retain exclusive file
 creation; resume never creates a missing id.
 

@@ -481,7 +481,7 @@ def _status_command(context: CommandContext) -> CommandResult:
         route = getattr(session, "inference_provider", None)
         mode = getattr(session, "inference_provider_mode", "fixed" if route else "automatic")
         if mode == "automatic":
-            route_status = f"automatic (currently {route})" if route else "automatic"
+            route_status = f"automatic (last observed {route})" if route else "automatic"
         else:
             route_status = f"{route} (fixed)" if route else "fixed"
         lines.append(f"Hugging Face inference provider: {route_status}")

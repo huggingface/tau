@@ -133,8 +133,10 @@ from tau_coding.provider_config import (
 )
 from tau_coding.provider_runtime import (
     ClosableModelProvider,
+    attach_response_headers_observer,
     create_dynamic_model_provider,
     create_model_provider,
+    outbound_huggingface_inference_provider,
 )
 from tau_coding.reload import CodingReloadSummary, ReloadCategorySummary
 from tau_coding.resources import (
@@ -475,6 +477,11 @@ class CodingSession:
         self._inference_provider_mode: InferenceProviderMode = config.inference_provider_mode or (
             "fixed" if config.inference_provider is not None else "automatic"
         )
+        if self._provider_name == "huggingface":
+            attach_response_headers_observer(
+                self._harness.config.provider,
+                self._observe_response_headers,
+            )
         self._provider_settings = config.provider_settings
         self._durable_provider_settings = config.provider_settings
         self._runtime_model_catalogs = dict(config.runtime_model_catalogs)
@@ -485,6 +492,8 @@ class CodingSession:
         self._auto_compact_enabled = config.auto_compact_enabled
         self._preview_model: ModelChoice | None = None
         self._preview_thinking: ThinkingLevel | None = None
+        self._preview_thinking_explicit = False
+        self._preview_thinking_choice: ModelChoice | None = None
         self._thinking_level = _state_thinking_level(
             state,
             default=_default_thinking_level_for_active_model(self),
@@ -865,7 +874,7 @@ class CodingSession:
 
     @property
     def inference_provider(self) -> str | None:
-        """Return the pinned Hugging Face backing provider, if any."""
+        """Return the fixed HF route or automatic mode's last observed provider."""
         return self._inference_provider
 
     @property
@@ -1104,6 +1113,8 @@ class CodingSession:
 
         self._preview_model = None
         self._preview_thinking = None
+        self._preview_thinking_explicit = False
+        self._preview_thinking_choice = None
         self._last_parent_id = target_id
 
         # Plain navigation is in-memory only. A summary above is the sole write,
@@ -1132,7 +1143,8 @@ class CodingSession:
     @property
     def thinking_level(self) -> ThinkingLevel:
         """Return the active thinking mode for future turns."""
-        if self._preview_thinking is not None:
+        choice = ModelChoice(self.provider_name, self.model)
+        if self._preview_thinking is not None and self._preview_thinking_choice == choice:
             return self._preview_thinking
         return self._thinking_level
 
@@ -1591,12 +1603,14 @@ class CodingSession:
     def set_model(self, model: str) -> None:
         """Switch the active model for future turns and make it the default."""
         provider = self._active_provider_config()
+        selected_thinking = self._thinking_level
         if provider is not None:
             validate_provider_model(provider, model)
+            selected_thinking = self._thinking_level_for_model_selection(provider, model=model)
         self._harness.config.model = model
         self._inference_provider = _configured_inference_provider(provider, model)
         self._inference_provider_mode = _configured_inference_provider_mode(provider, model)
-        self._sync_thinking_level_to_active_model()
+        self._thinking_level = selected_thinking
         self._refresh_runtime_provider()
         self._sync_image_support()
         self._persist_default_model_choice()
@@ -1613,15 +1627,17 @@ class CodingSession:
     async def apply_startup_model_override(self, model: str) -> None:
         """Activate and persist an explicit startup model before the next turn."""
         provider = self._active_provider_config()
+        selected_thinking = self._thinking_level
         if provider is not None:
             validate_provider_model(provider, model)
+            selected_thinking = self._thinking_level_for_model_selection(provider, model=model)
         if self.model == model:
             return
 
         self._harness.config.model = model
         self._inference_provider = _configured_inference_provider(provider, model)
         self._inference_provider_mode = _configured_inference_provider_mode(provider, model)
-        self._sync_thinking_level_to_active_model()
+        self._thinking_level = selected_thinking
         self._refresh_runtime_provider()
         self._sync_image_support()
         entry = ModelChangeEntry(
@@ -1699,10 +1715,9 @@ class CodingSession:
                 selected_inference_mode = _configured_inference_provider_mode(
                     selected_config, choice.model
                 )
-                selected_thinking = _coerced_thinking_level(
+                selected_thinking = self._thinking_level_for_model_selection(
                     selected_config,
                     model=choice.model,
-                    current=self._thinking_level,
                 )
                 candidate = _create_runtime_provider(
                     selected_config,
@@ -1804,7 +1819,7 @@ class CodingSession:
             inference_provider_mode=mode,
         )
         self._activate_runtime_provider(provider, provider_config)
-        return normalized or "automatic (will pin after the next successful response)"
+        return normalized or "automatic"
 
     def set_model_choice(self, choice: ModelChoice) -> None:
         """Switch provider/model as one operation."""
@@ -1881,12 +1896,50 @@ class CodingSession:
             raise ProviderConfigError(
                 f"Model is not available: {choice.provider_name}:{choice.model}"
             )
+        previous_choice = ModelChoice(self.provider_name, self.model)
+        keep_explicit = (
+            self._preview_thinking_explicit
+            and self._preview_thinking_choice == choice
+            and choice == previous_choice
+        )
+        if not keep_explicit:
+            # A thinking choice belongs to the model that was selected when the
+            # user made it. Moving to another model restores that model's own
+            # preference instead of carrying the pending choice across pairs.
+            self._preview_thinking = None
+            self._preview_thinking_explicit = False
+            self._preview_thinking_choice = None
         self._preview_model = choice
         levels = self.available_thinking_levels
         if not levels:
             self._preview_thinking = "off"
-        elif self.thinking_level not in levels:
-            self._preview_thinking = levels[0]
+            self._preview_thinking_explicit = False
+            self._preview_thinking_choice = choice
+        elif not keep_explicit:
+            provider = self._selected_provider_config()
+            preferred = (
+                provider.thinking_defaults.get(choice.model)
+                if provider is not None and self._config.thinking_level_override is None
+                else None
+            )
+            selected = (
+                preferred
+                if preferred in levels
+                else (
+                    _coerced_thinking_level(
+                        provider,
+                        model=choice.model,
+                        current=self._thinking_level,
+                    )
+                    if provider is not None
+                    else self._thinking_level
+                )
+            )
+            if selected not in levels:
+                selected = levels[0]
+            if selected != self._thinking_level:
+                self._preview_thinking = selected
+                self._preview_thinking_choice = choice
         self._invalidate_runtime_model_limits()
 
     def preview_thinking_level(self, level: str) -> str:
@@ -1900,6 +1953,8 @@ class CodingSession:
                 f"Thinking mode {normalized} is not available. Available: {', '.join(levels)}"
             )
         self._preview_thinking = normalized
+        self._preview_thinking_explicit = True
+        self._preview_thinking_choice = ModelChoice(self.provider_name, self.model)
         return f"Thinking mode: {normalized}"
 
     def preview_cycle_thinking_level(self) -> str:
@@ -1925,22 +1980,33 @@ class CodingSession:
     async def _commit_preview(self) -> None:
         """Commit the final pending selection before the next accepted user turn."""
         choice, thinking = self._preview_model, self._preview_thinking
+        thinking_explicit = self._preview_thinking_explicit
+        thinking_choice = self._preview_thinking_choice
+        target_choice = choice or ModelChoice(self._provider_name, self._harness.config.model)
+        if thinking_choice != target_choice:
+            thinking = None
+            thinking_explicit = False
         if choice is None and thinking is None:
+            self._preview_thinking = None
+            self._preview_thinking_explicit = False
+            self._preview_thinking_choice = None
             return
         self._preview_model = None
         self._preview_thinking = None
+        self._preview_thinking_explicit = False
+        self._preview_thinking_choice = None
         try:
             if choice is not None:
                 # A committed interactive selection is an explicit user choice,
                 # so it also becomes the durable default provider model.
                 await self.select_provider_model(choice, persist_default=True)
-            if thinking is not None and thinking != self._state.thinking_level:
+            if thinking is not None:
                 if thinking == "off" and not self.available_thinking_levels:
                     # A non-reasoning model has no effort control to rebuild.
                     self._thinking_level = "off"
                 if thinking != self._thinking_level and self.available_thinking_levels:
                     await self.set_thinking_level(thinking, persist_preference=False)
-                elif thinking == self._thinking_level:
+                elif thinking == self._thinking_level and thinking != self._state.thinking_level:
                     # A model switch can clamp thinking before set_thinking_level
                     # runs. Record that effective change on the same branch.
                     entry = ThinkingLevelChangeEntry(
@@ -1952,9 +2018,13 @@ class CodingSession:
                     await self._extension_runtime.emit_event(
                         ThinkingLevelChangedEvent(level=thinking)
                     )
+                if thinking_explicit:
+                    self._persist_thinking_level_choice()
         except Exception:
             self._preview_model = choice
             self._preview_thinking = thinking
+            self._preview_thinking_explicit = thinking_explicit
+            self._preview_thinking_choice = thinking_choice
             raise
 
     def cycle_scoped_model(self, *, reverse: bool = False) -> ModelChoice:
@@ -1998,10 +2068,9 @@ class CodingSession:
         provider_config = self._provider_settings.get_provider(provider_name)
         if model not in provider_config.models:
             raise ProviderConfigError(f"Model is not configured: {provider_name}:{model}")
-        thinking_level = _coerced_thinking_level(
+        thinking_level = self._thinking_level_for_model_selection(
             provider_config,
             model=model,
-            current=self._thinking_level,
         )
         try:
             provider = _create_runtime_provider(
@@ -2151,6 +2220,28 @@ class CodingSession:
         if resolved is not None:
             self._thinking_level = resolved
 
+    def _thinking_level_for_model_selection(
+        self,
+        provider: ProviderConfig,
+        *,
+        model: str,
+    ) -> ThinkingLevel:
+        """Resolve thinking before constructing a newly selected model runtime."""
+        levels = provider_thinking_levels(provider, model=model)
+        override = self._config.thinking_level_override
+        if override is not None:
+            resolved = resolve_startup_thinking_level(provider, model, cli_override=override)
+            assert resolved is not None
+            return resolved
+        remembered = provider.thinking_defaults.get(model)
+        if remembered in levels:
+            return remembered
+        return _coerced_thinking_level(
+            provider,
+            model=model,
+            current=self._thinking_level,
+        )
+
     def _sync_thinking_level_to_active_model(self) -> None:
         provider = self._active_provider_config()
         if provider is None:
@@ -2211,11 +2302,7 @@ class CodingSession:
             return
 
     def _observe_response_headers(self, headers: Mapping[str, str]) -> None:
-        if (
-            self.provider_name != "huggingface"
-            or self._inference_provider_mode != "automatic"
-            or self._inference_provider is not None
-        ):
+        if self.provider_name != "huggingface" or self._inference_provider_mode != "automatic":
             return
         route = next(
             (value for key, value in headers.items() if key.casefold() == "x-inference-provider"),
@@ -2227,12 +2314,8 @@ class CodingSession:
             route = validate_huggingface_inference_provider(route)
         except ProviderConfigError:
             return
-        provider, provider_config = self._build_runtime_provider(
-            inference_provider=route,
-        )
-        # Track staged providers immediately so a later index-write failure does
-        # not leak a provider-owned client. The active runtime remains unchanged.
-        self._owned_providers.append(provider)
+        if route == self._inference_provider:
+            return
         if self._config.session_manager is not None and self._config.session_id is not None:
             self._config.session_manager.touch_session(
                 self._config.session_id,
@@ -2242,13 +2325,14 @@ class CodingSession:
                 inference_provider_mode="automatic",
                 preserve_inference_provider=False,
             )
+        # Automatic observations are diagnostic state only. The active runtime
+        # remains unsuffixed so Hugging Face chooses a provider on every request.
         self._inference_provider = route
         self._config = replace(
             self._config,
             inference_provider=route,
             inference_provider_mode="automatic",
         )
-        self._activate_runtime_provider(provider, provider_config)
 
     def will_auto_retry(self, message: AssistantMessage) -> bool:
         """Return whether session orchestration will retry this assistant error."""
@@ -2263,7 +2347,11 @@ class CodingSession:
         return (
             self.provider_name == "huggingface"
             and self._inference_provider_mode == "automatic"
-            and self._inference_provider is not None
+            and outbound_huggingface_inference_provider(
+                self._inference_provider,
+                self._inference_provider_mode,
+            )
+            is not None
             and is_retryable_huggingface_route_error(message)
         )
 
@@ -2397,7 +2485,10 @@ class CodingSession:
         if self._runtime_provider_config is None:
             return
         provider, provider_config = self._build_runtime_provider(
-            inference_provider=self._inference_provider,
+            inference_provider=outbound_huggingface_inference_provider(
+                self._inference_provider,
+                self._inference_provider_mode,
+            ),
         )
         self._owned_providers.append(provider)
         self._activate_runtime_provider(provider, provider_config)
@@ -2905,6 +2996,7 @@ class CodingSession:
                 auto_compact_token_threshold=self._auto_compact_token_threshold,
                 auto_compact_enabled=self._auto_compact_enabled,
                 thinking_level=self._thinking_level,
+                thinking_level_override=self._config.thinking_level_override,
                 shell_command_prefix=self._config.shell_command_prefix,
                 skills_enabled=self._config.skills_enabled,
                 allowed_tool_names=self._config.allowed_tool_names,
@@ -3122,6 +3214,8 @@ class CodingSession:
         self._harness = replacement._harness
         self._preview_model = None
         self._preview_thinking = None
+        self._preview_thinking_explicit = False
+        self._preview_thinking_choice = None
         # Detach the replacement's persistence listener so writes advance
         # this session's parent pointers, not the discarded replacement's.
         if replacement._persistence_unsubscribe is not None:
@@ -3143,6 +3237,11 @@ class CodingSession:
         self._provider_name = replacement._provider_name
         self._inference_provider = replacement._inference_provider
         self._inference_provider_mode = replacement._inference_provider_mode
+        if self._provider_name == "huggingface":
+            attach_response_headers_observer(
+                self._harness.config.provider,
+                self._observe_response_headers,
+            )
         self._provider_settings = replacement._provider_settings
         self._durable_provider_settings = replacement._durable_provider_settings
         self._runtime_model_catalogs = replacement._runtime_model_catalogs
@@ -3925,6 +4024,7 @@ class CodingSession:
             model=self.model,
             provider_name=self.provider_name,
             inference_provider=self._inference_provider,
+            inference_provider_mode=self._inference_provider_mode,
             session_id=self._config.session_id,
         )
 
@@ -4730,16 +4830,34 @@ async def _prepare_provider_selection(
         selection.model,
         inference_provider,
     )
+    thinking_level = resolve_startup_thinking_level(
+        selection.provider,
+        selection.model,
+        preferred=config.thinking_level,
+        cli_override=config.thinking_level_override,
+    )
+    if (
+        config.thinking_level_override is None
+        and state.thinking_level is not None
+        and state.model == selection.model
+        and state.provider in {None, selection.provider.name}
+    ):
+        thinking_level = _coerced_thinking_level(
+            selection.provider,
+            model=selection.model,
+            current=normalize_thinking_level(state.thinking_level),
+            preferred=selection.provider.thinking_defaults.get(selection.model),
+        )
     try:
         runtime = _create_runtime_provider(
             selection.provider,
             credential_store=credential_store,
             model=selection.model,
-            inference_provider=inference_provider,
-            thinking_level=resolve_startup_thinking_level(
-                selection.provider,
-                selection.model,
+            inference_provider=outbound_huggingface_inference_provider(
+                inference_provider,
+                inference_provider_mode,
             ),
+            thinking_level=thinking_level,
         )
     except RuntimeError as exc:
         raise ProviderConfigError(str(exc)) from exc

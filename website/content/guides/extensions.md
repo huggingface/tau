@@ -183,7 +183,7 @@ def setup(tau):
     tau.context.cwd, tau.context.model, tau.context.provider_name
     tau.context.available_providers             # callable provider IDs
     tau.context.available_model_choices         # ModelChoice(provider_name, model)
-    tau.context.inference_provider             # current Hugging Face route, or None
+    tau.context.inference_provider             # fixed route or last automatic observation
     tau.context.inference_provider_mode        # "automatic" or "fixed"
     tau.context.session_id, tau.context.session_name
     tau.context.thinking_level, tau.context.system_prompt
@@ -215,12 +215,15 @@ session internals.
 
 `set_inference_provider(route)` lets provider-specific extensions select a
 Hugging Face inference-provider route for the active session. A provider name
-sets `context.inference_provider_mode` to `"fixed"`, so Tau honors the explicit
-selection and does not automatically fail over. Passing `None` selects
-`"automatic"` mode: the next successful response becomes a sticky route that
-Tau may replace after an exhausted retryable pre-output failure. Other providers
-reject the operation. The current resolved route is available as
-`context.inference_provider`.
+sets `context.inference_provider_mode` to `"fixed"`; Tau sends that explicit
+suffix and preserves it on resume. Passing `None` clears the fixed route and
+selects `"automatic"` mode, where every request sends the bare model ID. Other
+providers reject the operation.
+
+Read `context.inference_provider` together with the mode. In fixed mode it is
+the outbound route. In automatic mode it is only the last provider reported by
+Hugging Face, if any; Tau records that value for diagnostics but never reuses it
+as a suffix.
 
 `setup` must be a plain `def` (not `async def`). Event handlers may be sync
 or async and always receive `(event, context)`; the context is freshly created

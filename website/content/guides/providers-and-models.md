@@ -209,13 +209,13 @@ refreshes catalogs in the background and caches them in
 New models and capability changes can therefore arrive without upgrading Tau.
 Set `TAU_OFFLINE=1` to use cached/bundled data without catalog network access.
 
-For a new session without an explicit preference, Hugging Face initially routes
-the model automatically. After the first successful response, Tau reads Hugging
-Face's `x-inference-provider` response header and keeps that backing provider as
-a sticky automatic route. If that route later exhausts its normal retries with a
-retryable HTTP failure before producing output, Tau retries the interrupted turn
-once through unsuffixed automatic routing and makes the successful replacement
-the new sticky route. To choose a fixed provider instead, add a per-model
+For a session without an explicit preference, Tau sends the bare model ID on
+every request and lets Hugging Face choose the backing provider each time. Tau
+records Hugging Face's `x-inference-provider` response header on each assistant
+message for diagnostics and cache analysis. `/session` also shows the last
+observed provider, but Tau never turns that observation into an outbound suffix.
+Resuming an automatic session ignores a route saved by older sticky-routing
+versions. To choose a fixed provider instead, add a per-model
 `inference_providers` preference to `~/.tau/providers.json`:
 
 ```json
@@ -248,21 +248,19 @@ tau -e ./tau-huggingface
 
 Then use `/hf route` to pick from the model's currently live routes,
 `/hf route <provider>` to select a fixed route, or `/hf route automatic` to
-return to recoverable automatic routing. Switching models uses that model's
-configured fixed route or starts automatic resolution again. `/session` reports
-`automatic (currently <provider>)` for a sticky automatic route and
-`<provider> (fixed)` for an explicit route.
+clear a fixed route and return to non-sticky automatic routing. Switching models
+uses that model's configured fixed route or starts automatic routing again.
+`/session` reports `automatic (last observed <provider>)` when diagnostic
+metadata is available and `<provider> (fixed)` for an explicit route.
 
-Transient failures first retry on the same wire model, and stream failures are
-not retried or rerouted after model output has started. After those retries are
-exhausted, only sticky routes selected in automatic mode fail over; routes chosen
+Transient failures retain the normal provider-level retry rules: they retry the
+same wire model, and stream failures are not retried after model output has
+started. Automatic requests remain bare during those retries. Routes chosen
 through `/hf route <provider>` or the `inference_providers` preference remain
-fixed so Tau never overrides explicit user intent. Automatic failover emits
-visible retry progress and durable provider diagnostics. Pinning can reduce cold
-prefix-cache misses caused by cross-provider routing, but cannot prevent eviction,
-TTL expiry, or load balancing among workers within the chosen provider. A reroute
-may require a cold prefix prefill, and account-wide rate limits may still fail on
-the automatic retry. See
+fixed so Tau never overrides explicit user intent. A fixed route can improve
+provider-local prefix-cache consistency, but cannot prevent eviction, TTL expiry,
+or load balancing among workers. Automatic routing may switch providers and
+incur a cold prefix prefill. See
 [Configuration](/reference/configuration/#provider-preferences).
 
 ### Moonshot AI API vs. Kimi Code
@@ -385,9 +383,13 @@ catalog does not prevent the picker from opening when the active model is stale.
 A `/model` (or Ctrl+P/Shift+Ctrl+P) selection applies immediately to the session
 and is previewed in the status bar until your next message, when Tau commits it.
 Committed selections are also saved as the provider's **default model** in
-`~/.tau/providers.json`, so brand-new sessions start with the model you last
-chose. Launching with `tau -m <model>` overrides the default for that run only;
-it does not change the saved default. To edit defaults by hand, see
+`~/.tau/providers.json`. If you explicitly change the thinking level before
+sending, Tau remembers that level for the selected provider/model pair too.
+Brand-new sessions therefore restore both choices. Quitting before sending
+leaves saved defaults unchanged, and automatic thinking coercion caused by a
+model preview is not remembered. Launching with `tau -m <model>` or
+`--thinking <level>` overrides the corresponding default for that run only; it
+does not change saved preferences. To edit defaults by hand, see
 [configuration](/reference/configuration/).
 
 Tau validates the selected model against the active provider's configured model
