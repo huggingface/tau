@@ -6537,6 +6537,37 @@ async def test_session_resume_preserves_shell_command_prefix(tmp_path: Path) -> 
 
 
 @pytest.mark.anyio
+async def test_session_resume_preserves_cli_append_system_prompt_paths(tmp_path: Path) -> None:
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    first_cwd = tmp_path / "first"
+    second_cwd = tmp_path / "second"
+    first_cwd.mkdir()
+    second_cwd.mkdir()
+    first_record = manager.create_session(cwd=first_cwd, model="fake", title="First")
+    second_record = manager.create_session(cwd=second_cwd, model="fake", title="Second")
+    second_storage = JsonlSessionStorage(second_record.path)
+    append_paths = (tmp_path / "team-rules.md",)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(first_record.path),
+            cwd=first_record.cwd,
+            session_id=first_record.id,
+            session_manager=manager,
+            cli_append_system_prompt_paths=append_paths,
+        )
+    )
+    await second_storage.append(SessionInfoEntry(cwd=str(second_record.cwd)))
+    await second_storage.append(ModelChangeEntry(model="fake"))
+
+    await session.resume(second_record.id)
+
+    assert session.cli_append_system_prompt_paths == append_paths
+
+
+@pytest.mark.anyio
 async def test_session_resume_preserves_thinking_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

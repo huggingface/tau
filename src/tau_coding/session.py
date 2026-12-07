@@ -2932,6 +2932,7 @@ class CodingSession:
                 system=self._config.system,
                 custom_system_prompt=self._config.custom_system_prompt,
                 append_system_prompt=self._config.append_system_prompt,
+                cli_append_system_prompt_paths=self._config.cli_append_system_prompt_paths,
                 context_files=self._config.context_files,
                 resource_paths=self._config.resource_paths,
                 session_id=record.id,
