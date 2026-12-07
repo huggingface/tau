@@ -269,14 +269,18 @@ the loaded skill index in the system prompt; full skill instructions enter conte
 only when that skill is invoked. Click either heading (or focus it and press
 **Enter**) to expand or collapse that section independently, so both lists can
 remain open when needed. Every loaded skill or prompt is shown while its section
-is expanded. Click a skill, prompt template, or context-file row to replace the
+is expanded. The **Context** section lists project instructions and existing
+files passed through `--append-system-prompt`; literal append arguments do not
+create rows. Click a skill, prompt template, or context-file row to replace the
 transcript with a main-area editor. Use the **arrow keys** to move the editing
 cursor. **Ctrl+S** writes the edited contents to disk and reports success or
 failure without closing the editor. Tau refuses to overwrite a file changed on
 disk after it was opened, and blocks switching to another sidebar file while
 the current editor has unsaved changes. Save or close that file first.
 **Escape** closes the editor and restores the transcript. Run **`/reload`**
-after saving when you want the active session to use the changed resource.
+after saving when you want the active session to use a changed discovered
+resource. Files supplied through `--append-system-prompt` are read only at
+startup, so restart Tau after editing one to update the effective prompt.
 Skill rows open only that skill's
 main `SKILL.md`; supporting files in the skill directory are not exposed in the
 sidebar yet. Editable rows highlight and underline on hover. Model-visible skills
@@ -284,8 +288,9 @@ use a solid bullet (`•`), while user-only skills with
 `disable-model-invocation: true` use a hollow bullet (`◦`). If
 the sidebar content is
 taller than the available space, scroll it to see the remaining resource groups;
-the Tau version mark stays pinned at the bottom. Context files
-use a bullet list with one path per line, limited to five entries. When Tau loads a
+the Tau version mark stays pinned at the bottom. Project instruction files in
+**Context** use a bullet list with one path per line, limited to five entries;
+all explicit CLI append files follow those rows. When Tau loads a
 `SYSTEM.md` replacement or `APPEND_SYSTEM.md` addition from a user or project
 `.tau` directory, a separate **system prompt** section lists each active file.
 Tau omits that section when no system-prompt files are active. Truncated sections
