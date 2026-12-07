@@ -97,6 +97,9 @@ class SessionSummarySource(Protocol):
     def context_files(self) -> Sequence[ProjectContextFile]: ...
 
     @property
+    def cli_append_system_prompt_paths(self) -> Sequence[Path]: ...
+
+    @property
     def system_prompt_files(self) -> Sequence[Path]: ...
 
     @property
@@ -234,7 +237,12 @@ class SessionSidebar(Vertical):
         self.query_one("#sidebar-context-title", Static).styles.color = theme.prompt_text
         _replace_sidebar_file_widgets(
             self.query_one("#sidebar-context-content", Vertical),
-            _context_file_widgets(session.context_files, cwd=session.cwd, theme=theme),
+            _context_file_widgets(
+                session.context_files,
+                append_system_prompt_paths=session.cli_append_system_prompt_paths,
+                cwd=session.cwd,
+                theme=theme,
+            ),
         )
         skills = self.query_one("#sidebar-skills", Collapsible)
         skills.title = _skill_section_title(session, theme=theme)
@@ -336,6 +344,7 @@ def _session_resource_fingerprint(
         ),
         tuple((template.name, template.path) for template in session.prompt_templates),
         tuple(context.path for context in session.context_files),
+        tuple(session.cli_append_system_prompt_paths),
     )
 
 
@@ -2187,9 +2196,10 @@ def _build_sidebar_content(
         "off" if threshold is None else f"auto at {_compact_token_count(threshold)}",
         style=theme.completion_description,
     )
-    context = _limited_bullet_list(
-        _context_file_labels(session.context_files, cwd=session.cwd),
-        empty="No context files",
+    context = _sidebar_context_list(
+        session.context_files,
+        append_system_prompt_paths=session.cli_append_system_prompt_paths,
+        cwd=session.cwd,
         theme=theme,
     )
     system_prompt_sections: tuple[RenderableType, ...] = ()
@@ -3126,18 +3136,24 @@ def _replace_sidebar_file_widgets(container: Vertical, widgets: Sequence[Widget]
 def _context_file_widgets(
     context_files: Sequence[ProjectContextFile],
     *,
+    append_system_prompt_paths: Sequence[Path],
     cwd: Path,
     theme: TuiTheme,
 ) -> list[Widget]:
+    context_paths = [Path(context_file.path) for context_file in context_files]
+    visible_paths = [
+        *context_paths[:SIDEBAR_BULLET_LIST_LIMIT],
+        *append_system_prompt_paths,
+    ]
     widgets: list[Widget] = [
         SidebarFileItem(
-            _context_file_label(Path(context_file.path), cwd=cwd),
-            path=_absolute_sidebar_path(Path(context_file.path), cwd=cwd),
+            _context_file_label(path, cwd=cwd),
+            path=_absolute_sidebar_path(path, cwd=cwd),
             kind="Context",
         )
-        for context_file in context_files[:SIDEBAR_BULLET_LIST_LIMIT]
+        for path in visible_paths
     ]
-    hidden_count = len(context_files) - len(widgets)
+    hidden_count = max(0, len(context_paths) - SIDEBAR_BULLET_LIST_LIMIT)
     if hidden_count:
         widgets.append(
             Static(
@@ -3316,6 +3332,27 @@ def _resource_origin_label(origin: Path, *, cwd: Path) -> str:
         return f"~/{absolute_origin.relative_to(home).as_posix()}"
     except ValueError:
         return str(absolute_origin)
+
+
+def _sidebar_context_list(
+    context_files: Sequence[ProjectContextFile],
+    *,
+    append_system_prompt_paths: Sequence[Path],
+    cwd: Path,
+    theme: TuiTheme,
+) -> Text:
+    """Render limited project instructions followed by every CLI append file."""
+    context_labels = _context_file_labels(context_files, cwd=cwd)
+    append_labels = [_context_file_label(path, cwd=cwd) for path in append_system_prompt_paths]
+    text = _bullet_list(
+        [*context_labels[:SIDEBAR_BULLET_LIST_LIMIT], *append_labels],
+        empty="No context files",
+        theme=theme,
+    )
+    hidden_count = max(0, len(context_labels) - SIDEBAR_BULLET_LIST_LIMIT)
+    if hidden_count:
+        text.append(f"\n...({hidden_count} more)", style=theme.completion_description)
+    return text
 
 
 def _limited_bullet_list(

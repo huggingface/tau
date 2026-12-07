@@ -414,6 +414,7 @@ class CodingSessionConfig:
     # Shared preparation keeps transcript/trust/index writes staged until
     # PreparedCodingSession.adopt() reaches its durable commit point.
     defer_authoritative_writes: bool = False
+    cli_append_system_prompt_paths: tuple[Path, ...] = ()
 
 
 class CodingSession:
@@ -1219,6 +1220,11 @@ class CodingSession:
             else ()
         )
         return (*custom_paths, *self._append_system_prompt_paths)
+
+    @property
+    def cli_append_system_prompt_paths(self) -> tuple[Path, ...]:
+        """Return file arguments supplied through ``--append-system-prompt``."""
+        return self._config.cli_append_system_prompt_paths
 
     @property
     def context_token_estimate(self) -> int:
@@ -2926,6 +2932,7 @@ class CodingSession:
                 system=self._config.system,
                 custom_system_prompt=self._config.custom_system_prompt,
                 append_system_prompt=self._config.append_system_prompt,
+                cli_append_system_prompt_paths=self._config.cli_append_system_prompt_paths,
                 context_files=self._config.context_files,
                 resource_paths=self._config.resource_paths,
                 session_id=record.id,
