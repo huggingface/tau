@@ -1,5 +1,17 @@
 [
   {
+    "version": "0.4.14",
+    "date": "2026-12-12",
+    "sections": {
+      "Fixed": [
+        "Render local file:/// Markdown links as absolute paths in the terminal transcript.",
+        "Keep completed messages in turn history and preserve output when shell commands fail.",
+        "Stop buffered tool calls after Chat Completions stream errors and include custom messages in Responses and Codex requests.",
+        "Show the correct skill name for relative reads when using --cwd."
+      ]
+    }
+  },
+  {
     "version": "0.4.13",
     "date": "2026-12-02",
     "sections": {
