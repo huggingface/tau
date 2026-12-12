@@ -6,6 +6,8 @@ import re
 
 from tau_agent import (
     AssistantMessage,
+    CustomMessage,
+    ImageContent,
     TextContent,
     ThinkingContent,
     ToolCall,
@@ -13,8 +15,46 @@ from tau_agent import (
     UserMessage,
 )
 from tau_ai.anthropic import _build_messages_payload
+from tau_ai.content import messages_have_images
 from tau_ai.env import CACHE_RETENTION_NONE
+from tau_ai.openai_codex import _build_codex_payload
+from tau_ai.openai_compatible import _build_responses_payload
 from tau_ai.tool_call_ids import portable_tool_call_id
+
+
+def test_responses_include_custom_messages_as_user_content_without_render_metadata() -> None:
+    message = CustomMessage(
+        content="Build failed",
+        custom_type="build:status",
+        display=False,
+        details={"internal": "not for the model"},
+    )
+    start = UserMessage(content="Start")
+    for build in (_build_responses_payload, _build_codex_payload):
+        actual = build(model="test", system="", messages=[start, message], tools=[])
+        expected = build(
+            model="test", system="", messages=[start, UserMessage(content="Build failed")], tools=[]
+        )
+        assert actual["input"] == expected["input"]
+
+
+def test_responses_apply_user_image_handling_to_custom_messages() -> None:
+    image = ImageContent(data="YQ==", mime_type="image/png")
+    message = CustomMessage(content=[image], custom_type="snapshot")
+    assert messages_have_images([message])
+    for build in (_build_responses_payload, _build_codex_payload):
+        for vision in (False, True):
+            actual = build(
+                model="test", system="", messages=[message], tools=[], supports_images=vision
+            )
+            expected = build(
+                model="test",
+                system="",
+                messages=[UserMessage(content=[image])],
+                tools=[],
+                supports_images=vision,
+            )
+            assert actual["input"] == expected["input"]
 
 
 def test_portable_tool_call_id_preserves_safe_ids_and_hashes_native_ids() -> None:
