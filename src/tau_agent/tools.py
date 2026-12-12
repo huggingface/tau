@@ -24,6 +24,9 @@ class AgentToolResult(WireModel):
     content: list[TextContent | ImageContent] = Field(default_factory=list)
     details: JSONValue = None
     added_tool_names: list[str] | None = None
+    # Preserve output and details on failure. The event and transcript carry
+    # the final post-hook isError flag, not the nested result on the wire.
+    is_error: bool = Field(default=False, exclude=True)
     # Runtime-only: skip automatic follow-up when every final batch result opts in.
     terminate: bool | None = None
 

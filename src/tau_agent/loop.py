@@ -152,19 +152,23 @@ async def run_agent_loop(
                 signal=signal,
                 session_id=session_id,
             ):
-                yield event
                 if isinstance(event, MessageEndEvent) and isinstance(
                     event.message, AssistantMessage
                 ):
+                    # Subscribers persist at message_end. The consumer may close
+                    # the stream there, so commit before yielding the event.
                     assistant = event.message
+                    messages.append(assistant)
+                    new_messages.append(assistant)
+                yield event
 
             if assistant is None:  # defensive: _assistant_events always terminates
                 assistant = _error_message(model, "Provider produced no assistant message")
                 yield MessageStartEvent(message=assistant)
+                messages.append(assistant)
+                new_messages.append(assistant)
                 yield MessageEndEvent(message=assistant)
 
-            messages.append(assistant)
-            new_messages.append(assistant)
             if assistant.stop_reason in {"error", "aborted"}:
                 await _finish_turn(finish_turn, assistant, (), messages, new_messages, signal)
                 yield TurnEndEvent(message=assistant)
@@ -185,7 +189,6 @@ async def run_agent_loop(
                 ):
                     if isinstance(event, ToolExecutionEndEvent):
                         all_tools_terminate = all_tools_terminate and event.result.terminate is True
-                    yield event
                     if isinstance(event, MessageEndEvent) and isinstance(
                         event.message, ToolResultMessage
                     ):
@@ -200,6 +203,7 @@ async def run_agent_loop(
                             and event.message.is_error
                         ):
                             stop_note = event.message.text or None
+                    yield event
 
             # Termination is a batch scheduling hint, not an interruption of
             # sibling tools or cancellation. Only final, post-hook results count.
@@ -373,17 +377,14 @@ async def _execute_tool_call(
 
     if blocked:
         result = _error_result(block_reason or "Tool execution was blocked")
-        is_error = True
     elif signal is not None and signal.is_cancelled():
         result = _error_result("Operation aborted")
-        is_error = True
     else:
         tool = tools.get(call.name)
         if tool is None:
             result = _error_result(f"Tool {call.name} not found")
-            is_error = True
         else:
-            result, is_error, updates = await _run_tool(tool, call, signal)
+            result, updates = await _run_tool(tool, call, signal)
             for update in updates:
                 yield ToolExecutionUpdateEvent(
                     tool_call_id=call.id,
@@ -392,6 +393,7 @@ async def _execute_tool_call(
                     partial_result=update,
                 )
 
+    is_error = result.is_error
     if after_tool_call is not None:
         result, is_error = await after_tool_call(call, result, is_error)
 
@@ -417,7 +419,7 @@ async def _run_tool(
     tool: AgentTool,
     call: ToolCall,
     signal: CancellationToken | None,
-) -> tuple[AgentToolResult, bool, list[AgentToolResult]]:
+) -> tuple[AgentToolResult, list[AgentToolResult]]:
     updates: list[AgentToolResult] = []
     accepting = True
 
@@ -427,17 +429,17 @@ async def _run_tool(
 
     try:
         result = await tool.execute(call.id, call.arguments, signal, on_update)
-        return result, False, updates
+        return result, updates
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 - tools are an isolation boundary
-        return _error_result(str(exc)), True, updates
+        return _error_result(str(exc)), updates
     finally:
         accepting = False
 
 
 def _error_result(message: str) -> AgentToolResult:
-    return AgentToolResult(content=[TextContent(text=message)], details={})
+    return AgentToolResult(content=[TextContent(text=message)], details={}, is_error=True)
 
 
 def _error_message(model: str, message: str) -> AssistantMessage:
