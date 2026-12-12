@@ -152,19 +152,23 @@ async def run_agent_loop(
                 signal=signal,
                 session_id=session_id,
             ):
-                yield event
                 if isinstance(event, MessageEndEvent) and isinstance(
                     event.message, AssistantMessage
                 ):
+                    # Subscribers persist at message_end. The consumer may close
+                    # the stream there, so commit before yielding the event.
                     assistant = event.message
+                    messages.append(assistant)
+                    new_messages.append(assistant)
+                yield event
 
             if assistant is None:  # defensive: _assistant_events always terminates
                 assistant = _error_message(model, "Provider produced no assistant message")
                 yield MessageStartEvent(message=assistant)
+                messages.append(assistant)
+                new_messages.append(assistant)
                 yield MessageEndEvent(message=assistant)
 
-            messages.append(assistant)
-            new_messages.append(assistant)
             if assistant.stop_reason in {"error", "aborted"}:
                 await _finish_turn(finish_turn, assistant, (), messages, new_messages, signal)
                 yield TurnEndEvent(message=assistant)
@@ -185,7 +189,6 @@ async def run_agent_loop(
                 ):
                     if isinstance(event, ToolExecutionEndEvent):
                         all_tools_terminate = all_tools_terminate and event.result.terminate is True
-                    yield event
                     if isinstance(event, MessageEndEvent) and isinstance(
                         event.message, ToolResultMessage
                     ):
@@ -200,6 +203,7 @@ async def run_agent_loop(
                             and event.message.is_error
                         ):
                             stop_note = event.message.text or None
+                    yield event
 
             # Termination is a batch scheduling hint, not an interruption of
             # sibling tools or cancellation. Only final, post-hook results count.

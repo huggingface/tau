@@ -3798,10 +3798,9 @@ class CodingSession:
     ) -> None:
         """Close a run and retry failed persists still present in the transcript.
 
-        Keyed on message identity, not counts: the loop emits an assistant's
-        ``message_end`` before appending it to the transcript. A message whose
-        persist and append both failed cannot be retried here; the repair at
-        the next run start re-synthesizes and persists its tool result.
+        The loop appends completed messages before publishing ``message_end``.
+        Match by identity so an interrupted write can be retried without
+        persisting unrelated or already committed messages.
         """
         if events is not None:
             aclose = getattr(events, "aclose", None)
