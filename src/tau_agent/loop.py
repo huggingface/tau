@@ -377,17 +377,14 @@ async def _execute_tool_call(
 
     if blocked:
         result = _error_result(block_reason or "Tool execution was blocked")
-        is_error = True
     elif signal is not None and signal.is_cancelled():
         result = _error_result("Operation aborted")
-        is_error = True
     else:
         tool = tools.get(call.name)
         if tool is None:
             result = _error_result(f"Tool {call.name} not found")
-            is_error = True
         else:
-            result, is_error, updates = await _run_tool(tool, call, signal)
+            result, updates = await _run_tool(tool, call, signal)
             for update in updates:
                 yield ToolExecutionUpdateEvent(
                     tool_call_id=call.id,
@@ -396,6 +393,7 @@ async def _execute_tool_call(
                     partial_result=update,
                 )
 
+    is_error = result.is_error
     if after_tool_call is not None:
         result, is_error = await after_tool_call(call, result, is_error)
 
@@ -421,7 +419,7 @@ async def _run_tool(
     tool: AgentTool,
     call: ToolCall,
     signal: CancellationToken | None,
-) -> tuple[AgentToolResult, bool, list[AgentToolResult]]:
+) -> tuple[AgentToolResult, list[AgentToolResult]]:
     updates: list[AgentToolResult] = []
     accepting = True
 
@@ -431,17 +429,17 @@ async def _run_tool(
 
     try:
         result = await tool.execute(call.id, call.arguments, signal, on_update)
-        return result, False, updates
+        return result, updates
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 - tools are an isolation boundary
-        return _error_result(str(exc)), True, updates
+        return _error_result(str(exc)), updates
     finally:
         accepting = False
 
 
 def _error_result(message: str) -> AgentToolResult:
-    return AgentToolResult(content=[TextContent(text=message)], details={})
+    return AgentToolResult(content=[TextContent(text=message)], details={}, is_error=True)
 
 
 def _error_message(model: str, message: str) -> AssistantMessage:
