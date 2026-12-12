@@ -23,6 +23,10 @@ For each turn, the loop:
 That "call a tool, feed the result back, continue" cycle is what lets the model
 read a file, see its contents, and then decide what to edit.
 
+`AgentHarness.prompt()` and `continue_()` return lazy streams. A run starts on
+first iteration, so discarding an unstarted stream leaves the harness idle.
+Only one stream can run at a time, even if several were prepared while idle.
+
 ## Terminating tool results
 
 Normally a tool call causes another model request. A tool can instead return

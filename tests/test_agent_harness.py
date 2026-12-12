@@ -83,6 +83,34 @@ async def test_subscribers_receive_nested_message_updates_and_unsubscribe() -> N
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("continuation", [False, True])
+async def test_closing_unstarted_stream_does_not_reserve_harness(continuation: bool) -> None:
+    provider = FakeProvider([[assistant_done(AssistantMessage(content="Done"))]])
+    harness = AgentHarness(AgentHarnessConfig(provider=provider, model="fake", system=""))
+    stream = harness.continue_() if continuation else harness.prompt("discard")
+    await stream.aclose()
+    assert not harness.is_running
+    assert not harness.messages and not provider.calls
+    _ = [event async for event in harness.prompt("go")]
+    assert _texts(harness) == [("user", "go"), ("assistant", "Done")]
+
+
+@pytest.mark.anyio
+async def test_prepared_streams_cannot_start_concurrent_runs() -> None:
+    harness = AgentHarness(AgentHarnessConfig(provider=FakeProvider([]), model="fake", system=""))
+    first = harness.prompt("first")
+    second = harness.continue_()
+    await anext(first)
+    try:
+        with pytest.raises(RuntimeError, match="already running"):
+            await anext(second)
+        assert harness.is_running
+    finally:
+        await first.aclose()
+    assert not harness.is_running
+
+
+@pytest.mark.anyio
 async def test_harness_rejects_overlap_and_drains_followups() -> None:
     first = AssistantMessage(content="First")
     second = AssistantMessage(content="Second")
