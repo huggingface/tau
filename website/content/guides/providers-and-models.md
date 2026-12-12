@@ -100,6 +100,14 @@ cache breakpoint. Tau preserves that value as fresh input, retains the separate
 cache-read and cache-write counters, and reports total input as their sum. This
 keeps usage and cost displays aligned with Anthropic's response contract.
 
+#### Interrupted Codex streams
+
+Tau waits for a Responses terminal event before running tools. If the connection
+closes early, Tau can retry within the configured budget while it has only
+buffered partial tool arguments. Once it has streamed text, thinking or a
+complete tool call, it reports the interruption without replaying the turn.
+Partial output remains visible, and the interrupted turn runs no tools.
+
 #### Codex subscription context limits
 
 OpenAI's public API and the ChatGPT/Codex subscription are separate serving

@@ -222,7 +222,6 @@ class OpenAICodexProvider:
             attempt = 0
             while True:
                 emitted_content = False
-                emitted_thinking = False
                 try:
                     credentials = await self._config.credential_resolver()
                     headers = _build_codex_headers(
@@ -284,15 +283,14 @@ class OpenAICodexProvider:
                         async for event in _codex_provider_events(response, signal=signal):
                             if isinstance(
                                 event,
-                                ProviderTextDeltaEvent | ProviderToolCallEvent,
+                                ProviderTextDeltaEvent
+                                | ProviderThinkingDeltaEvent
+                                | ProviderToolCallEvent,
                             ):
                                 emitted_content = True
-                            elif isinstance(event, ProviderThinkingDeltaEvent):
-                                emitted_thinking = True
                             if (
                                 isinstance(event, ProviderErrorEvent)
                                 and not emitted_content
-                                and not emitted_thinking
                                 and self._should_retry(attempt)
                                 and _retryable_stream_error_event(event)
                             ):
@@ -338,7 +336,7 @@ class OpenAICodexProvider:
                             return
                         continue
                     yield ProviderErrorEvent(
-                        message=str(exc),
+                        message=str(exc) or type(exc).__name__,
                         data={"attempts": attempt + 1},
                     )
                     return
@@ -554,7 +552,9 @@ async def _codex_provider_events(
     finish_reason: str | None = None
     usage: Usage | None = None
 
+    event_count = 0
     async for event in _iter_sse_objects(response):
+        event_count += 1
         if signal is not None and signal.is_cancelled():
             return
         event_type = event.get("type")
@@ -693,6 +693,11 @@ async def _codex_provider_events(
             finish_reason = _finish_reason_from_response(event)
             usage = _usage_from_response(event) or usage
             break
+    else:
+        # EOF (including a bare [DONE]) does not commit a Responses turn.
+        raise httpx.RemoteProtocolError(
+            f"Codex stream ended without a terminal event (events received: {event_count})"
+        )
 
     content = assistant_content("".join(content_parts), tool_calls)
     if thinking_parts:
