@@ -1789,6 +1789,22 @@ async def test_textual_markdown_widget_uses_theme_link_style() -> None:
 
 
 @pytest.mark.anyio
+async def test_transcript_renders_local_file_uris_as_absolute_links() -> None:
+    source = "[doc](file:///tmp/a%20b.md#L2) `[code](file:///tmp/a)` [remote](file://host/a)"
+    app = TauTuiApp(FakeSession([AssistantMessage(content=source)]))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        content = app.query_one(TauMarkdownBlock).content
+
+    assert content.plain == "doc [code](file:///tmp/a) [remote](file://host/a)"
+    assert [
+        span.style.meta["@click"]
+        for span in content.spans
+        if isinstance(span.style, TextualStyle) and "@click" in span.style.meta
+    ] == ["link('/tmp/a%20b.md#L2')"]
+
+
+@pytest.mark.anyio
 async def test_transcript_markdown_paragraphs_keep_bottom_margin() -> None:
     """Paragraphs stay separated, but the last one adds no trailing blank line."""
     app = TauTuiApp(

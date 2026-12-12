@@ -206,7 +206,10 @@ session history, and print-mode transcripts retain every complete call and
 result.
 
 Markdown link hover styling underlines only the linked text, never the rest of its
-row. User message blocks use the same theme background as the prompt field and sidebar,
+row. The transcript renders local Markdown links like `[app](file:///src/app.py)`
+the same way as `[app](/src/app.py)`.
+
+User message blocks use the same theme background as the prompt field and sidebar,
 with light vertical padding so they read as blocks rather than highlighted lines.
 This visually ties submitted prompts to the composer.
 
