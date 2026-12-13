@@ -30,6 +30,12 @@ from tau_coding.commands import format_reload_summary
 from tau_coding.credentials import FileCredentialStore
 from tau_coding.extension_installer import ExtensionInstallError, install_extension
 from tau_coding.extensions import StderrUiBridge
+from tau_coding.extensions.builtins.subagents.settings import (
+    ENABLED_ENV as SUBAGENTS_ENABLED_ENV,
+)
+from tau_coding.extensions.builtins.subagents.settings import (
+    MAX_DEPTH_ENV as SUBAGENTS_MAX_DEPTH_ENV,
+)
 from tau_coding.models_dev_store import (
     ModelsDevRefreshError,
     ModelsDevRefreshResult,
@@ -392,6 +398,22 @@ def main(
             help="Also load trusted project .tau/extensions (additional code opt-in).",
         ),
     ] = False,
+    no_subagents: Annotated[
+        bool,
+        typer.Option(
+            "--no-subagents",
+            help="Turn off the built-in subagents (the `agent` tool) for this run.",
+        ),
+    ] = False,
+    subagents_depth: Annotated[
+        int | None,
+        typer.Option(
+            "--subagents-depth",
+            min=1,
+            max=3,
+            help="How many levels of subagents may nest below the main agent (1-3; default 2).",
+        ),
+    ] = None,
     approve: Annotated[
         bool,
         typer.Option("--approve", "-a", help="Trust protected project inputs for this run."),
@@ -459,6 +481,13 @@ def main(
             thinking_level_override = normalize_thinking_level(thinking)
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
+
+    # The subagents built-in reads these when it loads; setting them in the
+    # environment also carries the choice into its own subagent sessions.
+    if no_subagents:
+        environ[SUBAGENTS_ENABLED_ENV] = "0"
+    if subagents_depth is not None:
+        environ[SUBAGENTS_MAX_DEPTH_ENV] = str(subagents_depth)
 
     rpc_requested = mode is PrintOutputMode.rpc
     print_requested = print_mode or (mode is not None and not rpc_requested)

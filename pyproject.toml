@@ -66,3 +66,6 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+    "subagents: load the default-on subagents built-in extension (left out otherwise)",
+]
