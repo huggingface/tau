@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import json
 import sys
 from collections.abc import Callable, Sequence
 from functools import partial
@@ -16,6 +18,7 @@ from typer.core import TyperGroup
 
 from tau_agent.provider import ModelProvider
 from tau_agent.session import JsonlSessionStorage, SessionEntry, SessionStorage
+from tau_agent.types import JSONValue
 from tau_ai.env import (
     DEFAULT_OPENAI_COMPATIBLE_BASE_URL,
     DEFAULT_OPENAI_COMPATIBLE_MAX_RETRIES,
@@ -1405,6 +1408,18 @@ async def run_print_mode(
     if startup_model_override:
         await session.apply_startup_model_override(model)
     session.extension_runtime.set_ui_bridge(StderrUiBridge())
+    extension_turns: list[tuple[str, str | None, dict[str, JSONValue] | None]] = []
+    extension_wake = asyncio.Event()
+
+    def request_extension_turn(
+        content: str, custom_type: str | None, details: dict[str, JSONValue] | None
+    ) -> None:
+        extension_turns.append((content, custom_type, details))
+        extension_wake.set()
+
+    session.extension_runtime.set_turn_requested_callback(request_extension_turn)
+    if output == PrintOutputMode.json:
+        session.extension_runtime.set_host_event_listener(_print_extension_event)
     for diagnostic in session.resource_diagnostics:
         if diagnostic.kind == "project-trust":
             typer.echo(diagnostic.format(), err=True)
@@ -1452,9 +1467,45 @@ async def run_print_mode(
             return True
         async for event in session.prompt(prompt):
             renderer.render(event)
+        # Background extension work (such as background subagents) may still
+        # be running and may request follow-up turns: finish it before exiting.
+        while True:
+            if extension_turns:
+                content, custom_type, details = extension_turns.pop(0)
+                async for event in session.prompt(
+                    content, source="extension", custom_type=custom_type, details=details
+                ):
+                    renderer.render(event)
+                continue
+            queued = session.continue_queued()
+            if queued is not None:
+                # Delivered while the last run was ending: run it now.
+                async for event in queued:
+                    renderer.render(event)
+                continue
+            pending = session.extension_runtime.background_tasks
+            if not pending:
+                break
+            extension_wake.clear()
+            waiter = asyncio.ensure_future(extension_wake.wait())
+            try:
+                await asyncio.wait({*pending, waiter}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                waiter.cancel()
         return renderer.finish()
     finally:
         await session.aclose()
+
+
+def _print_extension_event(extension: str, event: str, data: dict[str, JSONValue]) -> None:
+    """Print an extension event inline with JSON print-mode events."""
+    typer.echo(
+        json.dumps(
+            {"type": "extension_event", "extension": extension, "event": event, "data": data},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    )
 
 
 class _MemorySessionStorage:
