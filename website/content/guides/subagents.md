@@ -90,7 +90,7 @@ reports progress as `extension_event` records with `"extension": "subagents"`:
 | Event | When |
 | --- | --- |
 | `subagent_start` | A subagent was created (status `queued`). |
-| `subagent_update` | It started running, or finished a turn. |
+| `subagent_update` | It started running, started or finished a tool call, or finished a turn. |
 | `subagent_event` | One of its own events: `message_end`, `tool_execution_start` or `tool_execution_end`, under `event`, with its `id`. |
 | `subagent_end` | It finished: `done`, `failed` or `stopped`. |
 | `subagents_settings` | `set_subagents` changed the settings. |

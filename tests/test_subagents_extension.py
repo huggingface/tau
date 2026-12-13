@@ -229,6 +229,32 @@ async def _until(predicate: Callable[[], bool], timeout: float = 5.0) -> None:
 # -- tests -------------------------------------------------------------------------
 
 
+async def test_tool_calls_update_the_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "notes.txt").write_text("hello\n")
+    provider = ScriptedProvider(
+        {
+            "Read the notes": [
+                _tool_call("agent", title="Read", task="Read notes.txt"),
+                _reply("Done."),
+            ],
+            "Read notes.txt": [
+                _tool_call("read", call_id="read-1", path=str(tmp_path / "notes.txt")),
+                _reply("It says hello."),
+            ],
+        }
+    )
+    parent = await _parent(tmp_path, provider, monkeypatch)
+    await _run(parent.session, "Read the notes")
+
+    updates = parent.named("subagent_update")
+    assert any(u["activity"] == "read" and u["toolCalls"] == 1 for u in updates)
+    after = [u for u in updates if u["toolCalls"] == 1]
+    assert after[-1]["activity"] is None
+    assert parent.named("subagent_end")[0]["toolCalls"] == 1
+
+
 async def test_foreground_subagent_returns_its_answer_and_persists(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

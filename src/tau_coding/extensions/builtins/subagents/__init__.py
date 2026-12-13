@@ -690,8 +690,10 @@ class SubagentsExtension:
             elif event_type == "tool_execution_start":
                 run.tool_calls += 1
                 run.activity = cast(str, getattr(event, "tool_name", None))
+                self._update(tree, run)
             elif event_type == "tool_execution_end":
                 run.activity = None
+                self._update(tree, run)
             elif event_type == "message_end":
                 message = getattr(event, "message", None)
                 if isinstance(message, AssistantMessage):
