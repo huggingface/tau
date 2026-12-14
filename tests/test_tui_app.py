@@ -340,6 +340,8 @@ class FakeSession:
                 handled=True,
                 message="Session info",
             )
+        if text == "/extensions":
+            return CommandResult(handled=True, extensions_picker_requested=True)
         if text == "/reload":
             self.reload_count += 1
             self.skills = (
@@ -13507,3 +13509,65 @@ async def test_tui_login_provider_search_autofocus() -> None:
 
         search = app.screen.query_one("#login-provider-search", Input)
         assert search.has_focus, "Search input failed to automatically gain focus on screen mount."
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_picker_turns_a_built_in_off_and_reports_it() -> None:
+    from tau_coding.extensions.loader import ExtensionStatus
+    from tau_coding.reload import CodingReloadSummary, ReloadCategorySummary
+    from tau_coding.tui.app import ExtensionsPickerScreen
+
+    unchanged = ReloadCategorySummary(before=0, after=0, changed=False)
+    applied: list[dict[str, bool]] = []
+    session = FakeSession()
+    session.extension_statuses = (  # type: ignore[attr-defined]
+        ExtensionStatus("subagents", "built-in", None, "on"),
+        ExtensionStatus("demo", "user", Path("/home/.tau/extensions/demo.py"), "on"),
+    )
+
+    async def set_extensions_enabled(changes: dict[str, bool]) -> CodingReloadSummary:
+        applied.append(dict(changes))
+        return CodingReloadSummary(
+            skills=unchanged,
+            prompt_templates=unchanged,
+            context_files=unchanged,
+            extensions=ReloadCategorySummary(before=2, after=1, changed=True),
+            diagnostics=unchanged,
+            system_prompt_rebuilt=True,
+        )
+
+    session.set_extensions_enabled = set_extensions_enabled  # type: ignore[attr-defined]
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        app.query_one("#prompt", PromptInput).text = "/extensions"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        picker = app.screen
+        assert isinstance(picker, ExtensionsPickerScreen)
+        rows = [
+            [label.render().plain for label in item.query(Label)] for item in picker.query(ListItem)
+        ]
+        assert rows == [["● subagents", "built-in", "on"], ["● demo", "user", "on"]]
+
+        await pilot.press("enter")
+        await pilot.pause()
+        rows = [
+            [label.render().plain for label in item.query(Label)] for item in picker.query(ListItem)
+        ]
+        assert rows[0] == ["○ subagents", "built-in", "off after reload"]
+
+        await pilot.press("down", "space")
+        await pilot.pause()
+        rows = [
+            [label.render().plain for label in item.query(Label)] for item in picker.query(ListItem)
+        ]
+        assert rows[1] == ["○ demo", "user", "off after reload"]
+
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.pause()
+
+        assert applied == [{"subagents": False, "demo": False}]
+        assert any("Extension subagents turned off." in item.text for item in app.state.items)

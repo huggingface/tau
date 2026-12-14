@@ -36,6 +36,9 @@ from tau_coding.extensions.builtins.subagents.settings import (
 from tau_coding.extensions.builtins.subagents.settings import (
     MAX_DEPTH_ENV as SUBAGENTS_MAX_DEPTH_ENV,
 )
+from tau_coding.extensions.settings import DISABLED_ENV as DISABLED_EXTENSIONS_ENV
+from tau_coding.extensions.settings import ENABLED_ENV as ENABLED_EXTENSIONS_ENV
+from tau_coding.extensions.settings import names_from_environment
 from tau_coding.models_dev_store import (
     ModelsDevRefreshError,
     ModelsDevRefreshResult,
@@ -391,6 +394,28 @@ def main(
             help="Disable extension directory discovery (explicit -e paths still load).",
         ),
     ] = False,
+    enable_extension: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--enable-extension",
+            metavar="NAME",
+            help=(
+                "Load an extension for this run even if settings.json turns it off "
+                "(repeatable; --disable-extension wins)."
+            ),
+        ),
+    ] = None,
+    disable_extension: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--disable-extension",
+            metavar="NAME",
+            help=(
+                "Leave an extension off for this run, built-ins included "
+                "(repeatable; explicit -e paths still load)."
+            ),
+        ),
+    ] = None,
     project_extensions: Annotated[
         bool,
         typer.Option(
@@ -571,6 +596,17 @@ def main(
         raise typer.Exit()
 
     extension_paths = tuple(extension or ())
+    # Environment variables rather than parameters, so every run mode and the
+    # sessions it starts see the same lists.
+    for key, flagged in (
+        (ENABLED_EXTENSIONS_ENV, enable_extension),
+        (DISABLED_EXTENSIONS_ENV, disable_extension),
+    ):
+        if flagged:
+            names = names_from_environment(environ, key) | {
+                name.strip() for name in flagged if name.strip()
+            }
+            environ[key] = ",".join(sorted(names))
     custom_system_prompt = (
         _resolve_prompt_input(system_prompt, option="--system-prompt")
         if system_prompt is not None
