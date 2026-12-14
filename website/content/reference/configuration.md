@@ -67,6 +67,12 @@ launching `tau`.
 Tau also reads user-level `.agents` resources: `~/.agents/skills/`,
 `~/.agents/prompts/`, `~/.agents/AGENTS.md`.
 
+`settings.json` may also contain a `subagents` object, `{"enabled": true,
+"maxDepth": 2, "maxConcurrent": 4}`, for the built-in
+[subagents](/guides/subagents/). The `--no-subagents` and `--subagents-depth`
+flags and the `TAU_SUBAGENTS` / `TAU_SUBAGENTS_MAX_DEPTH` environment variables
+override it.
+
 `settings.json` may contain `"defaultProjectTrust": "ask" | "always" |
 "never"`. It is user-global only; a project cannot choose its own trust
 policy. The default is `ask`. Interactive `ask` opens the trust modal; headless

@@ -2291,6 +2291,50 @@ def test_help_lists_thinking_option() -> None:
     assert "--thinking" in output
 
 
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], {}),
+        (["--no-subagents"], {"TAU_SUBAGENTS": "0"}),
+        (["--subagents-depth", "3"], {"TAU_SUBAGENTS_MAX_DEPTH": "3"}),
+    ],
+)
+def test_subagent_flags_reach_the_built_in_through_the_environment(
+    monkeypatch: pytest.MonkeyPatch, flags: list[str], expected: dict[str, str]
+) -> None:
+    import os
+
+    # setenv records the original state, so teardown also undoes the CLI's
+    # own writes; an empty value means "not set" to the extension.
+    monkeypatch.setenv("TAU_SUBAGENTS", "")
+    monkeypatch.setenv("TAU_SUBAGENTS_MAX_DEPTH", "")
+    seen: list[dict[str, str]] = []
+
+    async def fake_run_openai_print_mode(*args: object) -> bool:
+        seen.append(
+            {
+                key: os.environ[key]
+                for key in ("TAU_SUBAGENTS", "TAU_SUBAGENTS_MAX_DEPTH")
+                if os.environ.get(key)
+            }
+        )
+        return True
+
+    monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
+    monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
+
+    result = CliRunner().invoke(app, ["--print", *flags, "hi"])
+
+    assert result.exit_code == 0, result.output
+    assert seen == [expected]
+
+
+def test_subagents_depth_is_bounded() -> None:
+    result = CliRunner().invoke(app, ["--print", "--subagents-depth", "4", "hi"])
+
+    assert result.exit_code != 0
+
+
 def test_disable_extension_flags_reach_every_session_through_the_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -94,6 +94,23 @@ def _llama_cpp_setup_with_context(
     setup(api, context)
 
 
+def _subagents_setup(api: ExtensionAPI) -> None:
+    """Load the subagents extension with process defaults."""
+    from tau_coding.extensions.builtins.subagents import setup
+
+    setup(api)
+
+
+def _subagents_setup_with_context(
+    api: ExtensionAPI,
+    context: BuiltInExtensionContext,
+) -> None:
+    """Load the subagents extension with the session's Tau home and environment."""
+    from tau_coding.extensions.builtins.subagents import setup
+
+    setup(api, context)
+
+
 # Product capabilities are declared explicitly so filesystem discovery or
 # project inputs cannot change what Tau treats as trusted.
 BUILT_IN_EXTENSIONS: tuple[BuiltInExtension, ...] = (
@@ -102,6 +119,12 @@ BUILT_IN_EXTENSIONS: tuple[BuiltInExtension, ...] = (
         setup=_llama_cpp_setup,
         hidden=True,
         setup_with_context=_llama_cpp_setup_with_context,
+    ),
+    BuiltInExtension(
+        name="subagents",
+        setup=_subagents_setup,
+        hidden=True,
+        setup_with_context=_subagents_setup_with_context,
     ),
 )
 

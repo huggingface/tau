@@ -92,6 +92,10 @@ from tau_coding.system_prompt import PromptSection
 # queued message so custom messages render correctly whether they trigger a new
 # turn or are injected into a running one.
 TurnRequestedCallback = Callable[[str, "str | None", "dict[str, JSONValue] | None"], None]
+HostEventListener = Callable[[str, str, "dict[str, JSONValue]"], None]
+"""Host callback receiving ``(extension_name, event_name, data)`` extension events."""
+ExtensionRpcHandler = Callable[["dict[str, JSONValue]"], Awaitable[JSONValue]]
+"""Async handler for an extension-registered headless (RPC) command."""
 
 
 class BoundModelChoice(Protocol):
@@ -144,6 +148,12 @@ class BoundSession(Protocol):
     def project_trust_resolution(self) -> ProjectTrustResolution | None: ...
 
     @property
+    def allowed_tool_names(self) -> frozenset[str] | None: ...
+
+    @property
+    def project_extensions_enabled(self) -> bool: ...
+
+    @property
     def is_running(self) -> bool: ...
 
     @property
@@ -167,6 +177,8 @@ class BoundSession(Protocol):
 
     async def append_custom_entry(self, namespace: str, data: dict[str, JSONValue]) -> None: ...
 
+    def set_disabled_tool_names(self, owner: str, names: frozenset[str]) -> None: ...
+
     async def set_label(self, target_id: str, label: str | None) -> object: ...
 
     def set_inference_provider(self, route: str | None) -> str: ...
@@ -183,6 +195,16 @@ class ExtensionCommand:
     usage: str
     aliases: tuple[str, ...]
     handler: ExtensionCommandHandler
+
+
+@dataclass(frozen=True, slots=True)
+class ExtensionRpcCommand:
+    """A headless (RPC) command registered by an extension."""
+
+    extension: str
+    source_id: str
+    name: str
+    handler: ExtensionRpcHandler
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,6 +322,9 @@ class ExtensionRuntime:
         self._session: BoundSession | None = None
         self._ui: UiBridge = ui or NullUiBridge()
         self._turn_requested: TurnRequestedCallback | None = None
+        self._host_event_listener: HostEventListener | None = None
+        self._rpc_commands: dict[str, ExtensionRpcCommand] = {}
+        self._background_tasks: set[asyncio.Task[object]] = set()
         self._harness_unsubscribe: Callable[[], None] | None = None
         self._extension_turn_index = 0
 
@@ -389,12 +414,14 @@ class ExtensionRuntime:
         self._extensions.clear()
         self._tools.clear()
         self._commands.clear()
+        self._rpc_commands.clear()
         self._prompt_guidelines.clear()
         self._prompt_sections.clear()
         self._message_renderers.clear()
         self._renderer_failures_reported.clear()
         self._inactive.clear()
         self._turn_requested = None
+        self._host_event_listener = None
         self._session = None
 
     async def aclose(self) -> ProviderRegistryCloseResult:
@@ -622,6 +649,50 @@ class ExtensionRuntime:
             aliases=aliases,
             handler=handler,
         )
+
+    def register_rpc_command(
+        self,
+        source_id: str,
+        extension_name: str,
+        name: str,
+        handler: ExtensionRpcHandler,
+    ) -> None:
+        """Register an extension headless command; first registration wins.
+
+        Hosts dispatch these only after their own built-in commands, so an
+        extension can never shadow a protocol command.
+        """
+        normalized = name.strip()
+        if not normalized:
+            raise ValueError("RPC command name must be a non-empty string")
+        existing = self._rpc_commands.get(normalized)
+        if existing is not None:
+            self._load_diagnostics.append(
+                ResourceDiagnostic(
+                    kind="extension",
+                    name=extension_name,
+                    message=(
+                        f"RPC command `{normalized}` already registered by extension"
+                        f" `{existing.extension}`; ignoring duplicate"
+                    ),
+                )
+            )
+            return
+        self._rpc_commands[normalized] = ExtensionRpcCommand(
+            extension=extension_name,
+            source_id=source_id,
+            name=normalized,
+            handler=handler,
+        )
+
+    def rpc_command(self, name: str) -> ExtensionRpcCommand | None:
+        """Return the extension RPC command registered under ``name``, if any."""
+        return self._rpc_commands.get(name)
+
+    @property
+    def rpc_commands(self) -> tuple[ExtensionRpcCommand, ...]:
+        """Return extension RPC commands in registration order."""
+        return tuple(self._rpc_commands.values())
 
     def register_message_renderer(
         self,
@@ -893,6 +964,56 @@ class ExtensionRuntime:
         self._turn_requested = callback
 
     @property
+    def turn_requested_callback(self) -> TurnRequestedCallback | None:
+        """Return the installed host turn callback, if any."""
+        return self._turn_requested
+
+    def set_host_event_listener(self, listener: HostEventListener | None) -> None:
+        """Install the host callback that receives extension-emitted events.
+
+        Headless hosts forward these to their clients (RPC writes them as
+        ``extension_event`` records; JSON print mode prints them inline).
+        Without a listener, emitted events are dropped.
+        """
+        self._host_event_listener = listener
+
+    @property
+    def host_event_listener(self) -> HostEventListener | None:
+        """Return the installed host event listener, if any."""
+        return self._host_event_listener
+
+    def emit_host_event(self, extension_name: str, event: str, data: dict[str, JSONValue]) -> None:
+        """Forward one extension event to the host listener, if installed."""
+        listener = self._host_event_listener
+        if listener is None:
+            return
+        try:
+            listener(extension_name, event, data)
+        except Exception as exc:  # noqa: BLE001 - host listener isolation boundary
+            self._runtime_diagnostics.append(
+                ResourceDiagnostic(
+                    kind="extension",
+                    name=extension_name,
+                    message=f"host listener for event `{event}` raised: {exc!r}",
+                    severity="error",
+                )
+            )
+
+    def track_background_task(self, task: asyncio.Task[object]) -> None:
+        """Track extension-owned background work so hosts can wait for it."""
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    @property
+    def background_tasks(self) -> tuple[asyncio.Task[object], ...]:
+        """Return extension background tasks that have not finished yet."""
+        return tuple(task for task in self._background_tasks if not task.done())
+
+    def set_disabled_tools(self, extension_name: str, names: frozenset[str]) -> None:
+        """Hide tools by name from the bound session, owned by ``extension_name``."""
+        self.session_view.set_disabled_tool_names(extension_name, names)
+
+    @property
     def ui(self) -> UiBridge:
         """Return the active UI bridge."""
         return self._ui
@@ -921,6 +1042,11 @@ class ExtensionRuntime:
     def paths(self) -> TauPaths:
         """Return the resolved Tau filesystem paths for this runtime."""
         return self._paths
+
+    @property
+    def registered_extension_names(self) -> tuple[str, ...]:
+        """Return the names of every loaded extension, hidden built-ins included."""
+        return tuple(extension.name for extension in self._extensions)
 
     @property
     def extension_names(self) -> tuple[str, ...]:

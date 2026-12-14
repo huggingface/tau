@@ -503,6 +503,10 @@ class CodingSession:
             None
         )
         self._owned_providers: list[ClosableModelProvider] = []
+        # Full composed tool list (after `allowed_tool_names`), before any
+        # extension-owned hiding through `set_disabled_tool_names`.
+        self._composed_tools: list[AgentTool] | None = None
+        self._disabled_tool_names: dict[str, frozenset[str]] = {}
         self._close_task: asyncio.Task[None] | None = None
         self._diagnostic_logger = AgentCallDiagnosticLogger.from_paths(self._resource_paths.paths)
         self._credential_store = FileCredentialStore(
@@ -777,6 +781,8 @@ class CodingSession:
         )
         if previous_runtime is not None:
             extension_runtime.set_ui_bridge(previous_runtime.ui)
+            extension_runtime.set_turn_requested_callback(previous_runtime.turn_requested_callback)
+            extension_runtime.set_host_event_listener(previous_runtime.host_event_listener)
         session = cls(
             config,
             state=state,
@@ -990,6 +996,66 @@ class CodingSession:
     def tools(self) -> tuple[AgentTool, ...]:
         """Return the tools available to the agent."""
         return tuple(self._harness.config.tools)
+
+    @property
+    def disabled_tool_names(self) -> frozenset[str]:
+        """Return tool names currently hidden by extensions."""
+        return frozenset().union(*self._disabled_tool_names.values())
+
+    def set_disabled_tool_names(self, owner: str, names: frozenset[str]) -> None:
+        """Hide tools by name on behalf of ``owner`` (an extension name).
+
+        Each owner's set replaces its previous one; the session hides the
+        union. Hidden tools stay composed, so restoring them needs no reload,
+        and the set survives `/reload`. The system prompt is rebuilt when the
+        visible tool list changes. A run already in progress keeps the tool
+        list it started with, so the change applies from the next run.
+        """
+        if names:
+            self._disabled_tool_names[owner] = frozenset(names)
+        else:
+            self._disabled_tool_names.pop(owner, None)
+        self._apply_visible_tools()
+
+    def _apply_visible_tools(self) -> None:
+        """Publish the composed tools minus the hidden ones, and rebuild the
+        system prompt if the visible list changed."""
+        if self._composed_tools is None:
+            self._composed_tools = list(self._harness.config.tools)
+        tools = self._without_disabled_tools(self._composed_tools)
+        if [tool.name for tool in tools] == [tool.name for tool in self._harness.config.tools]:
+            return
+        self._harness.config.tools = tools
+        if self._config.system is None:
+            self._harness.config.system = build_system_prompt(
+                BuildSystemPromptOptions(
+                    cwd=self._config.cwd,
+                    tools=tools,
+                    skills=self._skills,
+                    custom_prompt=(
+                        self._config.custom_system_prompt
+                        if self._config.custom_system_prompt is not None
+                        else self._custom_system_prompt
+                    ),
+                    append_sections=_append_prompt_sections(
+                        self._append_system_prompts,
+                        self._append_system_prompt_paths,
+                        self._config.append_system_prompt,
+                    ),
+                    context_files=self._context_files,
+                    extra_guidelines=self._extension_runtime.prompt_guidelines,
+                    extra_sections=self._extension_runtime.sourced_prompt_sections,
+                    custom_prompt_source=_custom_prompt_source(
+                        explicit=self._config.custom_system_prompt is not None,
+                        path=self._custom_system_prompt_path,
+                    ),
+                )
+            )
+        self._invalidate_context_usage_cache()
+
+    def _without_disabled_tools(self, tools: Sequence[AgentTool]) -> list[AgentTool]:
+        hidden = self.disabled_tool_names
+        return [tool for tool in tools if tool.name not in hidden]
 
     @property
     def extension_tool_sources(self) -> dict[str, str]:
@@ -1369,6 +1435,16 @@ class CodingSession:
         return self._project_trust_resolution
 
     @property
+    def allowed_tool_names(self) -> frozenset[str] | None:
+        """Return the tool allowlist this session was configured with, if any."""
+        return self._config.allowed_tool_names
+
+    @property
+    def project_extensions_enabled(self) -> bool:
+        """Return whether this session was allowed to load project extensions."""
+        return self._config.project_extensions_enabled
+
+    @property
     def theme_dirs(self) -> tuple[Path, ...]:
         """Return theme directories permitted by this session's trust snapshot."""
         return self._resource_paths.themes_dirs
@@ -1614,6 +1690,23 @@ class CodingSession:
             steering=self.queued_steering_messages,
             follow_up=self.queued_follow_up_messages,
         )
+
+    def continue_queued(self) -> AsyncIterator[CodingSessionEvent] | None:
+        """Run messages queued after the last run stopped reading its queues.
+
+        A message queued while a run is ending (after its last follow-up
+        check, before it reports itself idle) would otherwise wait for the
+        next prompt. Hosts call this once a run ends; it returns ``None`` when
+        nothing is queued or a run is active. Every queued message is
+        delivered as steering, so the new run reads them all before its first
+        model call.
+        """
+        if self.is_running or self._harness.pending_message_count == 0:
+            return None
+        queued = self._harness.clear_queues()
+        for message in (*queued.steering, *queued.follow_up):
+            self._harness.steer_message(message)
+        return self.continue_()
 
     def clear_queued_messages(self) -> QueuedMessages:
         """Clear queued steering and follow-up messages."""
@@ -2667,9 +2760,10 @@ class CodingSession:
                 image_support=self._image_support,
             )
         )
-        staged_tools = _filter_tools(
+        staged_composed_tools = _filter_tools(
             staged_runtime.compose_tools(base_tools), self._config.allowed_tool_names
         )
+        staged_tools = self._without_disabled_tools(staged_composed_tools)
         staged_commands = self._config.command_registry or staged_runtime.build_command_registry()
         after_system_prompt_inputs = _system_prompt_resource_signatures(
             skills=resources.skills,
@@ -2721,6 +2815,9 @@ class CodingSession:
         await old_runtime.emit_session_shutdown("reload")
         old_runtime.clear_ui_components()
         staged_runtime.set_ui_bridge(previous_ui)
+        # Host seams outlive a reload: headless hosts install these once.
+        staged_runtime.set_turn_requested_callback(old_runtime.turn_requested_callback)
+        staged_runtime.set_host_event_listener(old_runtime.host_event_listener)
         staged_runtime.bind(self)
         await staged_runtime.emit_session_start("reload")
 
@@ -2750,10 +2847,18 @@ class CodingSession:
         self._command_registry = staged_commands
         self._extension_runtime = staged_runtime
         self._provider_registry = staged_runtime.provider_registry
+        self._composed_tools = staged_composed_tools
         self._harness.config.tools = staged_tools
         self._harness.config.system = staged_system
         if system_prompt_rebuilt:
             self._invalidate_context_usage_cache()
+        # Hiding is kept across reloads, except for extensions the reload
+        # removed; a `session_start("reload")` hook may also have changed it
+        # after `staged_tools` was computed.
+        loaded = set(staged_runtime.registered_extension_names)
+        for owner in [name for name in self._disabled_tool_names if name not in loaded]:
+            del self._disabled_tool_names[owner]
+        self._apply_visible_tools()
         staged_runtime.attach_harness_listener(self._harness.subscribe)
         # Retirement invalidates publication synchronously; async close then
         # waits for cooperative provider callback cleanup or reports bounded
@@ -3206,6 +3311,8 @@ class CodingSession:
         self._config = replacement._config
         self._state = replacement._state
         self._harness = replacement._harness
+        self._composed_tools = replacement._composed_tools
+        self._disabled_tool_names = replacement._disabled_tool_names
         self._preview_model = None
         self._preview_thinking = None
         self._preview_thinking_explicit = False

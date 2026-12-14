@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import json
 import sys
 from collections.abc import Callable, Sequence
 from functools import partial
@@ -16,6 +18,7 @@ from typer.core import TyperGroup
 
 from tau_agent.provider import ModelProvider
 from tau_agent.session import JsonlSessionStorage, SessionEntry, SessionStorage
+from tau_agent.types import JSONValue
 from tau_ai.env import (
     DEFAULT_OPENAI_COMPATIBLE_BASE_URL,
     DEFAULT_OPENAI_COMPATIBLE_MAX_RETRIES,
@@ -27,6 +30,12 @@ from tau_coding.commands import format_reload_summary
 from tau_coding.credentials import FileCredentialStore
 from tau_coding.extension_installer import ExtensionInstallError, install_extension
 from tau_coding.extensions import StderrUiBridge
+from tau_coding.extensions.builtins.subagents.settings import (
+    ENABLED_ENV as SUBAGENTS_ENABLED_ENV,
+)
+from tau_coding.extensions.builtins.subagents.settings import (
+    MAX_DEPTH_ENV as SUBAGENTS_MAX_DEPTH_ENV,
+)
 from tau_coding.extensions.settings import DISABLED_ENV as DISABLED_EXTENSIONS_ENV
 from tau_coding.extensions.settings import disabled_from_environment
 from tau_coding.models_dev_store import (
@@ -402,6 +411,22 @@ def main(
             help="Also load trusted project .tau/extensions (additional code opt-in).",
         ),
     ] = False,
+    no_subagents: Annotated[
+        bool,
+        typer.Option(
+            "--no-subagents",
+            help="Turn off the built-in subagents (the `agent` tool) for this run.",
+        ),
+    ] = False,
+    subagents_depth: Annotated[
+        int | None,
+        typer.Option(
+            "--subagents-depth",
+            min=1,
+            max=3,
+            help="How many levels of subagents may nest below the main agent (1-3; default 2).",
+        ),
+    ] = None,
     approve: Annotated[
         bool,
         typer.Option("--approve", "-a", help="Trust protected project inputs for this run."),
@@ -469,6 +494,13 @@ def main(
             thinking_level_override = normalize_thinking_level(thinking)
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
+
+    # The subagents built-in reads these when it loads; setting them in the
+    # environment also carries the choice into its own subagent sessions.
+    if no_subagents:
+        environ[SUBAGENTS_ENABLED_ENV] = "0"
+    if subagents_depth is not None:
+        environ[SUBAGENTS_MAX_DEPTH_ENV] = str(subagents_depth)
 
     rpc_requested = mode is PrintOutputMode.rpc
     print_requested = print_mode or (mode is not None and not rpc_requested)
@@ -1425,6 +1457,18 @@ async def run_print_mode(
     if startup_model_override:
         await session.apply_startup_model_override(model)
     session.extension_runtime.set_ui_bridge(StderrUiBridge())
+    extension_turns: list[tuple[str, str | None, dict[str, JSONValue] | None]] = []
+    extension_wake = asyncio.Event()
+
+    def request_extension_turn(
+        content: str, custom_type: str | None, details: dict[str, JSONValue] | None
+    ) -> None:
+        extension_turns.append((content, custom_type, details))
+        extension_wake.set()
+
+    session.extension_runtime.set_turn_requested_callback(request_extension_turn)
+    if output == PrintOutputMode.json:
+        session.extension_runtime.set_host_event_listener(_print_extension_event)
     for diagnostic in session.resource_diagnostics:
         if diagnostic.kind == "project-trust":
             typer.echo(diagnostic.format(), err=True)
@@ -1472,9 +1516,45 @@ async def run_print_mode(
             return True
         async for event in session.prompt(prompt):
             renderer.render(event)
+        # Background extension work (such as background subagents) may still
+        # be running and may request follow-up turns: finish it before exiting.
+        while True:
+            if extension_turns:
+                content, custom_type, details = extension_turns.pop(0)
+                async for event in session.prompt(
+                    content, source="extension", custom_type=custom_type, details=details
+                ):
+                    renderer.render(event)
+                continue
+            queued = session.continue_queued()
+            if queued is not None:
+                # Delivered while the last run was ending: run it now.
+                async for event in queued:
+                    renderer.render(event)
+                continue
+            pending = session.extension_runtime.background_tasks
+            if not pending:
+                break
+            extension_wake.clear()
+            waiter = asyncio.ensure_future(extension_wake.wait())
+            try:
+                await asyncio.wait({*pending, waiter}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                waiter.cancel()
         return renderer.finish()
     finally:
         await session.aclose()
+
+
+def _print_extension_event(extension: str, event: str, data: dict[str, JSONValue]) -> None:
+    """Print an extension event inline with JSON print-mode events."""
+    typer.echo(
+        json.dumps(
+            {"type": "extension_event", "extension": extension, "event": event, "data": data},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    )
 
 
 class _MemorySessionStorage:
