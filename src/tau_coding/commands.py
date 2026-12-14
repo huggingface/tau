@@ -128,6 +128,7 @@ class CommandResult:
     model_selection_provider: str | None = None
     model_selection_model: str | None = None
     tools_picker_requested: bool = False
+    extensions_picker_requested: bool = False
     scoped_models_picker_requested: bool = False
     skills_picker_requested: bool = False
     theme_picker_requested: bool = False
@@ -360,6 +361,15 @@ def create_default_command_registry() -> CommandRegistry:
             description="Browse tools available to the active session.",
             handler=_tools_command,
             search_terms=("capabilities", "reference"),
+        )
+    )
+    registry.register(
+        SlashCommand(
+            name="extensions",
+            usage="/extensions",
+            description="Turn extensions on or off, built-ins included.",
+            handler=_extensions_command,
+            search_terms=("plugins", "built-in", "disable", "enable"),
         )
     )
     registry.register(
@@ -670,6 +680,12 @@ def _format_sessions(context: CommandContext) -> str:
 
 def _tools_command(context: CommandContext) -> CommandResult:
     return CommandResult(handled=True, tools_picker_requested=True)
+
+
+def _extensions_command(context: CommandContext) -> CommandResult:
+    if context.args:
+        return CommandResult(handled=True, message="Usage: /extensions")
+    return CommandResult(handled=True, extensions_picker_requested=True)
 
 
 def _model_command(context: CommandContext) -> CommandResult:

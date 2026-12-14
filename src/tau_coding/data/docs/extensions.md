@@ -78,6 +78,14 @@ the stable `built-in:<name>` source ID, and the hidden flag. A setup failure is 
 normal extension diagnostic and rolls back that source's registrations without
 blocking later extensions or startup.
 
+`/extensions` lists every extension (built-ins included) and turns them on or
+off: the list is saved as `"extensions": {"disabled": [...]}` in
+`~/.tau/settings.json` and applied with a reload. A disabled extension is never
+imported; `-e` paths always load. `--disable-extension NAME` (or
+`TAU_DISABLED_EXTENSIONS=a,b`) adds names for one run; `--enable-extension NAME`
+(or `TAU_ENABLED_EXTENSIONS=a,b`) loads names the file turns off. When both name
+an extension, it stays off.
+
 Every staged runtime loads each declaration once. Reload, resume, new-session,
 and cwd replacement create a fresh generation; retiring the old generation
 invalidates captured APIs, removes source registrations, and cancels its dynamic

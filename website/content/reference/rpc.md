@@ -23,8 +23,8 @@ carry request IDs.
 The protocol supports Pi-compatible prompting (`prompt`, `steer`, `follow_up`, `abort`), state
 and message inspection, complete Pi-shaped model references, model and thinking cycling,
 auto-compaction control, direct shell commands, HTML export, new/resumed sessions, entry cursors,
-session statistics and trees, forking, last-assistant lookup, session naming, and command
-discovery. Unknown commands and invalid arguments return `success: false` without stopping the
+session statistics and trees, forking, last-assistant lookup, session naming, command
+discovery, and turning extensions on or off. Unknown commands and invalid arguments return `success: false` without stopping the
 process.
 
 Use `agent_settled`, not `agent_end`, to decide that a run is fully idle: retries, overflow
@@ -61,6 +61,21 @@ request id, so a subagent is named by `subagentId`:
 ```json
 {"id":"7","type":"stop_subagent","subagentId":"3f2a9c1d0b4e"}
 ```
+
+## Extensions
+
+`get_extensions` lists every extension, built-ins included. `set_extension_enabled` saves the
+change in `settings.json`, reloads extensions and returns the new list; it fails while a prompt
+is streaming or for an unknown name.
+
+```json
+{"id":"1","type":"get_extensions"}
+{"id":"1","type":"response","command":"get_extensions","success":true,"data":{"extensions":[{"name":"llama.cpp","source":"built-in","path":null,"state":"on"}]}}
+{"id":"2","type":"set_extension_enabled","name":"llama.cpp","enabled":false}
+```
+
+`state` is `on`, `off` (turned off by settings or `--disable-extension`) or `failed` (import or
+setup raised).
 
 ## Framing
 

@@ -82,9 +82,15 @@ from tau_coding.events import (
     SessionInfoChangedEvent,
     ThinkingLevelChangedEvent,
 )
+from tau_coding.extensions.loader import ExtensionStatus
 from tau_coding.extensions.provider_registry import DynamicProviderRegistry
 from tau_coding.extensions.providers import DynamicProvider, ProviderModel
 from tau_coding.extensions.runtime import ExtensionRuntime
+from tau_coding.extensions.settings import (
+    disabled_extensions,
+    load_disabled_extensions,
+    save_disabled_extensions,
+)
 from tau_coding.models_dev_store import ModelsDevRefreshResult, refresh_models_dev_catalog
 from tau_coding.oauth import account_id_from_access_token
 from tau_coding.paths import TauPaths
@@ -555,6 +561,7 @@ class CodingSession:
         injected_credentials = (
             previous_runtime.provider_credentials if previous_runtime is not None else None
         )
+        disabled, settings_problem = disabled_extensions(runtime_paths, environ)
         extension_runtime = ExtensionRuntime(
             paths=runtime_paths,
             credentials=injected_credentials or credential_store,
@@ -570,6 +577,8 @@ class CodingSession:
             durable_providers=(
                 config.provider_settings.providers if config.provider_settings else ()
             ),
+            disabled_extensions=disabled,
+            settings_problem=settings_problem,
         )
         extension_runtime.load(
             unfiltered_resource_paths,
@@ -1455,6 +1464,48 @@ class CodingSession:
     def extension_runtime(self) -> ExtensionRuntime:
         """Return the extension runtime bound to this session."""
         return self._extension_runtime
+
+    @property
+    def extension_statuses(self) -> tuple[ExtensionStatus, ...]:
+        """Return every extension with its source and state (on, off or failed)."""
+        return self._extension_runtime.extension_statuses
+
+    @property
+    def _tau_paths(self) -> TauPaths:
+        return self._resource_paths.paths or TauPaths(
+            home=self._resource_paths.root,
+            agents_home=self._resource_paths.agents_root or Path.home() / ".agents",
+        )
+
+    async def set_extensions_enabled(self, changes: Mapping[str, bool]) -> CodingReloadSummary:
+        """Turn extensions on or off in ``settings.json``, then reload them.
+
+        Refused while Tau is working, since the reload replaces every
+        extension. Names must be ones `extension_statuses` lists. If the reload
+        fails, the previous setting is written back. A name turned off by this
+        run's ``--disable-extension`` stays off until the next run.
+        """
+        self._require_idle("change extensions")
+        known = {status.name for status in self.extension_statuses}
+        unknown = sorted(set(changes) - known)
+        if unknown:
+            raise ValueError(f"Unknown extension: {', '.join(unknown)}")
+        paths = self._tau_paths
+        before = load_disabled_extensions(paths)
+        after = set(before)
+        for name, enabled in changes.items():
+            if enabled:
+                after.discard(name)
+            else:
+                after.add(name)
+        save_disabled_extensions(paths, after)
+        try:
+            return await self.reload()
+        except BaseException:
+            # Put the old list back; a failure here must not hide the reload's.
+            with suppress(Exception):
+                save_disabled_extensions(paths, before)
+            raise
 
     @property
     def extension_names(self) -> tuple[str, ...]:
@@ -2626,6 +2677,7 @@ class CodingSession:
         # first so project code cannot import before the destination decision.
         unfiltered_paths = resource_paths_with_cwd(self._config.resource_paths, self.cwd)
         previous_ui = self._extension_runtime.ui
+        disabled, settings_problem = disabled_extensions(self._tau_paths, environ)
         staged_runtime = ExtensionRuntime(
             durable_providers=(
                 self._provider_settings.providers if self._provider_settings else ()
@@ -2634,13 +2686,9 @@ class CodingSession:
             environment=self._extension_runtime.provider_environment,
             built_in_credentials=self._extension_runtime.built_in_credentials,
             built_in_http_client=self._extension_runtime.built_in_http_client,
-            paths=(
-                self._resource_paths.paths
-                or TauPaths(
-                    home=self._resource_paths.root,
-                    agents_home=self._resource_paths.agents_root or Path.home() / ".agents",
-                )
-            ),
+            paths=self._tau_paths,
+            disabled_extensions=disabled,
+            settings_problem=settings_problem,
         )
         staged_runtime.load(
             unfiltered_paths,
