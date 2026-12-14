@@ -27,6 +27,8 @@ from tau_coding.extensions.builtins.subagents.settings import (
 from tau_coding.resources import TauResourcePaths
 from tau_coding.rpc import RpcServer
 
+GUIDANCE = "Use `agent` to hand a self-contained task"
+
 pytestmark = [pytest.mark.subagents, pytest.mark.anyio]
 
 
@@ -271,7 +273,7 @@ async def test_foreground_subagent_returns_its_answer_and_persists(
     parent = await _parent(tmp_path, provider, monkeypatch)
     tool_names = [tool.name for tool in parent.session.tools]
     assert {"agent", "get_subagent_result", "steer_subagent"} <= set(tool_names)
-    assert "Use `agent` to hand a self-contained task" in parent.session.system_prompt
+    assert GUIDANCE in parent.session.system_prompt
 
     await _run(parent.session, "Find the answer")
 
@@ -342,6 +344,7 @@ async def test_depth_one_hides_tools_from_subagents(
     await _run(parent.session, "Top")
 
     assert "agent" not in provider.calls_for("Level one")[0].tools
+    assert GUIDANCE not in provider.calls_for("Level one")[0].system
     await parent.session.aclose()
 
 
@@ -352,16 +355,19 @@ async def test_turning_off_hides_tools_and_set_subagents_restores_them(
     parent = await _parent(tmp_path, ScriptedProvider({}), monkeypatch)
     assert "agent" not in [tool.name for tool in parent.session.tools]
     assert "Delegate a task to a subagent" not in parent.session.system_prompt
+    assert GUIDANCE not in parent.session.system_prompt
 
     state = await parent.rpc("set_subagents", enabled=True, maxDepth=9)
 
     assert state == {"enabled": True, "maxDepth": 3, "maxConcurrent": 4}
     assert "agent" in [tool.name for tool in parent.session.tools]
     assert "Delegate a task to a subagent" in parent.session.system_prompt
+    assert GUIDANCE in parent.session.system_prompt
     assert parent.named("subagents_settings")[-1]["enabled"] is True
 
     await parent.rpc("set_subagents", enabled=False)
     assert "agent" not in [tool.name for tool in parent.session.tools]
+    assert GUIDANCE not in parent.session.system_prompt
     with pytest.raises(ValueError, match="enabled must be a boolean"):
         await parent.rpc("set_subagents", enabled="yes")
     await parent.session.aclose()
