@@ -34,7 +34,9 @@ on by default. User docs: `website/content/guides/subagents.md`.
 
   Without this, parents waiting on their children would fill every slot and deadlock.
 - **Background runs.** These finish with a `send_custom_message` of type
-  `subagent-notification`; when the parent is idle, it starts a turn. A subagent keeps its own
+  `subagent-notification`; when the parent is idle, it starts a turn. The model reads the
+  `<task-notification>` XML; a message renderer for that type shows frontends a status line
+  and a preview of the answer instead (the TUI, and text print mode). A subagent keeps its own
   session open until its background subagents finish and the turns they request have run.
 - **Persistence.** For a saved main session, each subagent's transcript is stored at
   `<session>.subagents/<id>.jsonl`, at every depth in one flat folder, with a summary sidecar

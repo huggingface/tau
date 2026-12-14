@@ -19,6 +19,7 @@ from tau_agent.messages import AgentMessage, ToolResultMessage, assistant_conten
 from tau_agent.session import JsonlSessionStorage
 from tau_agent.tools import AgentTool
 from tau_coding import CodingSession, CodingSessionConfig, SessionManager, TauPaths
+from tau_coding.extensions.api import CustomMessageView, MessageRenderOptions
 from tau_coding.extensions.builtins.subagents.settings import (
     SubagentSettings,
     load_subagent_settings,
@@ -776,3 +777,66 @@ async def test_subagents_keep_the_parent_tool_allowlist(tmp_path: Path) -> None:
         assert "bash" not in {tool.name for tool in session.tools}
     finally:
         await session.aclose()
+
+
+async def test_the_extension_renders_its_notifications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = await _parent(tmp_path, ScriptedProvider({}), monkeypatch)
+    view = _notification("done", "Slow", "slow result")
+
+    card = parent.session.extension_runtime.render_custom_message(
+        view.custom_type, view.content, view.details, False
+    )
+    await parent.session.aclose()
+
+    assert (
+        card == "[green]✓[/green] [bold]Subagent finished[/bold] [dim]·[/dim] Slow\n  slow result"
+    )
+
+
+def _notification(status: str, title: str, result: str) -> CustomMessageView:
+    content = (
+        f"<task-notification>\n<id>sub-1</id>\n<title>{title}</title>\n<status>{status}"
+        f"</status>\n<result>\n{result}\n</result>\n</task-notification>"
+    )
+    details = {"id": "sub-1", "title": title, "status": status}
+    return CustomMessageView(subagents.NOTIFICATION_TYPE, content, details)
+
+
+def test_notification_card_previews_the_answer_until_expanded() -> None:
+    view = _notification("done", "Survey", "one\ntwo\nthree\nfour\nfive")
+
+    collapsed = subagents.render_notification(view, MessageRenderOptions(expanded=False))
+    expanded = subagents.render_notification(view, MessageRenderOptions(expanded=True))
+
+    assert collapsed.splitlines() == [
+        "[green]✓[/green] [bold]Subagent finished[/bold] [dim]·[/dim] Survey",
+        "  one",
+        "  two",
+        "  three",
+        "  [dim]… 2 more lines (Ctrl+O to expand)[/dim]",
+    ]
+    assert expanded.splitlines()[1:] == ["  one", "  two", "  three", "  four", "  five"]
+
+
+def test_notification_card_escapes_markup_and_marks_failures() -> None:
+    view = _notification("failed", "[bold]x", "Error: [red]boom[/red]")
+
+    card = subagents.render_notification(view, MessageRenderOptions())
+
+    assert card.splitlines() == [
+        "[red]✗[/red] [bold]Subagent failed[/bold] [dim]·[/dim] \\[bold]x",
+        "  Error: \\[red]boom\\[/red]",
+    ]
+
+
+def test_notification_card_falls_back_to_the_raw_text() -> None:
+    view = CustomMessageView(subagents.NOTIFICATION_TYPE, "not the usual shape", None)
+
+    card = subagents.render_notification(view, MessageRenderOptions())
+
+    assert card.splitlines() == [
+        "[dim]•[/dim] [bold]Subagent finished[/bold] [dim]·[/dim] Subagent",
+        "  not the usual shape",
+    ]

@@ -26,7 +26,9 @@ parallel. A subagent gets no tool its parent lacks: a `--tools` allowlist and
 A subagent starts with no memory of the conversation, so the model writes each
 task to stand on its own. When a background subagent finishes, the agent gets a
 `<task-notification>` message with its status and answer; if the agent is
-idle, that message starts a new turn. A result fetched with
+idle, that message starts a new turn. The transcript shows it as a short card:
+the status, the title and the first lines of the answer (Ctrl+O shows all of
+it), while the model reads the full message. A result fetched with
 `get_subagent_result(wait: true)` is not notified again.
 
 ## Nesting and limits

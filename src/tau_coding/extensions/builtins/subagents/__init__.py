@@ -21,6 +21,8 @@ Design notes (see ``dev-notes/subagents.md``):
   ``subagent_end`` / ``subagent_event`` extension events and the
   ``get_subagents``, ``get_subagent_messages``, ``steer_subagent``,
   ``stop_subagent`` and ``set_subagents`` RPC commands.
+* The ``<task-notification>`` is a custom message: the model reads the XML,
+  while frontends show it through a message renderer (``render_notification``).
 """
 
 from __future__ import annotations
@@ -36,6 +38,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import uuid4
 
+from rich.markup import escape
+
 from tau_agent.messages import AgentMessage, AssistantMessage, ImageContent, TextContent
 from tau_agent.session.entries import SessionEntry
 from tau_agent.tools import AgentTool, AgentToolResult, ToolCancellationToken, ToolUpdateCallback
@@ -49,12 +53,19 @@ from tau_coding.extensions.builtins.subagents.settings import (
 from tau_coding.paths import TauPaths
 
 if TYPE_CHECKING:
-    from tau_coding.extensions.api import ExtensionAPI, ExtensionContext
+    from tau_coding.extensions.api import (
+        CustomMessageView,
+        ExtensionAPI,
+        ExtensionContext,
+        MessageRenderOptions,
+    )
     from tau_coding.session import CodingSession
 
 EXTENSION_NAME = "subagents"
 TOOL_NAMES = frozenset({"agent", "get_subagent_result", "steer_subagent"})
 NOTIFICATION_TYPE = "subagent-notification"
+# A collapsed notification shows this many lines of the subagent's answer.
+NOTIFICATION_PREVIEW_LINES = 3
 SESSION_DIR_SUFFIX = ".subagents"
 # Only completed messages and tool boundaries are forwarded live; streaming
 # deltas stay inside the subagent.
@@ -246,6 +257,7 @@ class SubagentsExtension:
             api.add_prompt_guideline(guideline)
         api.on("session_start", self._on_session_start)
         api.on("session_shutdown", self._on_session_shutdown)
+        api.register_message_renderer(NOTIFICATION_TYPE, render_notification)
         api.register_rpc_command("get_subagents", self._rpc_list)
         api.register_rpc_command("get_subagent_messages", self._rpc_messages)
         api.register_rpc_command("steer_subagent", self._rpc_steer)
@@ -720,8 +732,8 @@ class SubagentsExtension:
         body = run.result if run.status == "done" else (run.error or run.result or "")
         content = (
             "<task-notification>\n"
-            f"<id>{run.id}</id>\n<title>{run.title}</title>\n<status>{run.status}</status>\n"
-            f"<result>\n{body}\n</result>\n</task-notification>"
+            f"<id>{run.id}</id>\n<title>{run.title}</title>\n<status>{run.status}"
+            f"{_RESULT_START}{body}{_RESULT_END}"
         )
         with suppress(Exception):
             # The parent session may be gone (closed or replaced); then the
@@ -1021,6 +1033,50 @@ async def _read_messages(session_file: Path | None) -> list[AgentMessage]:
     return list(SessionState.from_entries(entries).messages)
 
 
+# The notification wraps the answer between these; the renderer cuts it back out.
+_RESULT_START = "</status>\n<result>\n"
+_RESULT_END = "\n</result>\n</task-notification>"
+# Status → (mark, colour, what the header says).
+_NOTIFICATION_STATUS = {
+    "done": ("✓", "green", "finished"),
+    "failed": ("✗", "red", "failed"),
+    "stopped": ("■", "yellow", "stopped"),
+}
+
+
+def _notification_result(content: str) -> str:
+    start = content.find(_RESULT_START)
+    if start < 0 or not content.endswith(_RESULT_END):
+        return content
+    return content[start + len(_RESULT_START) : -len(_RESULT_END)]
+
+
+def render_notification(view: CustomMessageView, options: MessageRenderOptions) -> str:
+    """Show a finished subagent as a short card instead of the raw XML.
+
+    The model still reads the ``<task-notification>`` text; this only changes
+    what frontends show: a status line with the title and, collapsed, the
+    first lines of the answer.
+    """
+    details = view.details or {}
+    title = str(details.get("title") or "Subagent")
+    status = str(details.get("status") or "")
+    mark, colour, verb = _NOTIFICATION_STATUS.get(status, ("•", "dim", status or "finished"))
+    header = (
+        f"[{colour}]{mark}[/{colour}] [bold]Subagent {verb}[/bold] [dim]·[/dim] {escape(title)}"
+    )
+    lines = _notification_result(view.content).strip().splitlines()
+    hidden = 0
+    if not options.expanded and len(lines) > NOTIFICATION_PREVIEW_LINES:
+        hidden = len(lines) - NOTIFICATION_PREVIEW_LINES
+        lines = lines[:NOTIFICATION_PREVIEW_LINES]
+    rows = [header, *(f"  {escape(line)}" for line in lines)]
+    if hidden:
+        plural = "s" if hidden != 1 else ""
+        rows.append(f"  [dim]… {hidden} more line{plural} (Ctrl+O to expand)[/dim]")
+    return "\n".join(rows)
+
+
 def setup(api: ExtensionAPI, context: BuiltInExtensionContext | None = None) -> None:
     """Load the subagents extension with its trusted runtime dependencies."""
     paths = context.paths if context is not None else TauPaths()
@@ -1039,5 +1095,6 @@ __all__ = [
     "SubagentTree",
     "SubagentsExtension",
     "load_child_session",
+    "render_notification",
     "setup",
 ]
