@@ -20,6 +20,7 @@ from tau_agent.messages import (
 )
 from tau_agent.provider import ModelProvider
 from tau_agent.tools import AgentTool
+from tau_agent.turns import FinishTurn
 
 EventListener = Callable[[AgentEvent], Awaitable[None] | None]
 QueueMode = Literal["one_at_a_time", "all"]
@@ -46,6 +47,7 @@ class AgentHarnessConfig:
     session_id: str | None = None
     before_tool_call: BeforeToolCall | None = None
     after_tool_call: AfterToolCall | None = None
+    finish_turn: FinishTurn | None = None
 
 
 class SimpleCancellationToken:
@@ -146,7 +148,6 @@ class AgentHarness:
 
     def prompt_message(self, message: AgentMessage) -> AsyncIterator[AgentEvent]:
         self._ensure_not_running()
-        self._running = True
         return self._run(prompts=(message,))
 
     def prompt(self, content: str) -> AsyncIterator[AgentEvent]:
@@ -154,7 +155,6 @@ class AgentHarness:
 
     def continue_(self) -> AsyncIterator[AgentEvent]:
         self._ensure_not_running()
-        self._running = True
         return self._run()
 
     async def _run(
@@ -162,7 +162,11 @@ class AgentHarness:
         *,
         prompts: Sequence[AgentMessage] = (),
     ) -> AsyncIterator[AgentEvent]:
+        # An unstarted async generator never enters its finally block. Reserve
+        # the run on first iteration, rechecking streams prepared while idle.
+        self._ensure_not_running()
         signal = SimpleCancellationToken()
+        self._running = True
         self._current_signal = signal
         try:
             # Repair dangling tool calls here, not in prompt()/continue_(),
@@ -186,6 +190,7 @@ class AgentHarness:
                 get_follow_up_messages=self._drain_follow_up_messages,
                 before_tool_call=self._config.before_tool_call,
                 after_tool_call=self._config.after_tool_call,
+                finish_turn=self._config.finish_turn,
             ):
                 await self._notify(event)
                 yield event

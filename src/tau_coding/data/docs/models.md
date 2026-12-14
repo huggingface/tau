@@ -93,19 +93,31 @@ it does not silently replace the model.
 
 Provider/model selection precedence is explicit CLI selection, the resumed
 transcript's provider-aware model entry, the session record for legacy sessions,
-a durable default, and then a usable durable provider. Dynamic local providers
-are selected only by explicit startup, a resumed local session, or an in-session
+a durable default, and then a usable durable provider. A model chosen in the
+interactive `/model` picker is previewed until the next message, then committed
+and saved as the durable default provider model in `~/.tau/providers.json`.
+An explicitly selected thinking level is committed at the same boundary and
+remembered for that provider/model pair; model-driven compatibility coercions
+are not saved. Explicit CLI `--model` and `--thinking` startup remain
+per-invocation and do not update durable defaults. Dynamic local providers are
+selected only by explicit startup, a resumed local session, or an in-session
 `/model`/`/local` action. The old `llama-cpp` catalog provider is not migrated;
 configure the built-in `llama.cpp` layer separately through `/local`.
 
 ## Hugging Face routing
 
-Hugging Face routing has two session modes. Automatic mode keeps the provider
-from the first successful response as a sticky route, but retries once through
-unsuffixed routing after that route exhausts retryable pre-output HTTP failures.
-A configured or extension-selected provider is fixed and never silently
-overridden. The external Hugging Face extension controls these modes with
-`/hf route`; core owns safe continuation, persistence, and reroute diagnostics.
+Hugging Face routing has two session modes. Automatic mode sends the bare model
+ID on every request so Hugging Face chooses the backing provider each time. Tau
+records the provider reported by `x-inference-provider` for response diagnostics
+and shows the last observed provider in `/session`, but never turns that
+observation into an outbound suffix. Resuming an automatic session ignores any
+route saved by older sticky-routing versions. A configured or
+extension-selected provider is fixed, sends `<model>:<provider>`, and survives
+resume. Legacy records with a route but no mode remain fixed.
+
+The external Hugging Face extension controls these modes with `/hf route`.
+`/hf route automatic` clears a fixed route; later observations remain
+diagnostic only. Normal provider-level retry rules are unchanged.
 
 ## Changing the built-in catalog
 
@@ -164,9 +176,14 @@ retain the account-matched snapshot or static Codex fallback.
 `TAU_OFFLINE=1` disables catalog network access and permits only the cached or
 bundled data.
 
-Explicit startup and resume of a Codex model absent from the static catalog
-perform authenticated discovery before model validation. Such live-only selections
-require successful discovery; offline startup still supports static models.
+Committed `/model` and Ctrl+P/Shift+Ctrl+P selections also save live-only Codex
+models as default provider/model ID references in `providers.json`, without
+copying account-specific inventory or metadata into the durable catalog.
+Startup, resume, and saved defaults for a Codex model absent from the static
+catalog are validated against an account-matched cache or authenticated discovery.
+Offline startup supports static models and live-only models present in the
+matching account's cache. An unavailable saved model produces an error rather
+than silently starting a different model.
 If a refreshed inventory omits the active model, its existing runtime metadata
 remains usable without restoring that model to the picker. Resume restores the
 transcript's model selection, not the model from the session being left. If an

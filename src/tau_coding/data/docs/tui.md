@@ -39,10 +39,12 @@ refresh failures leave the existing list usable. A missing active model after a
 catalog refresh does not prevent either picker from opening or interrupt the
 committed provider. Model selections and thinking
 changes in the TUI update immediately, but only the final selection is recorded
-in session history before the next accepted user message. Unsent selections are
-lost on restart and do not update defaults for future sessions. Use `tau update --models` for
-forced public-catalog revalidation or `TAU_OFFLINE=1` to disable catalog network
-access.
+in session history before the next accepted user message. At that commit point,
+Tau also remembers the selected model and any explicitly chosen thinking level
+for that provider/model pair. Unsent selections are lost on restart and leave
+saved defaults unchanged. Automatic thinking coercion during a model preview is
+never saved. Use `tau update --models` for forced public-catalog revalidation or
+`TAU_OFFLINE=1` to disable catalog network access.
 
 ## `/sidebar`
 

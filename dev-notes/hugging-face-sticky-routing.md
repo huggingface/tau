@@ -1,5 +1,10 @@
 # Hugging Face session-scoped provider routing
 
+> Historical note: issue #819 replaced sticky automatic routes with non-sticky
+> routing. See `hugging-face-non-sticky-automatic-routing.md` for current
+> behavior. Explicit fixed routes and the logical-to-wire alias design below
+> remain supported.
+
 Issue: <https://github.com/huggingface/tau/issues/559>
 
 ## What changed

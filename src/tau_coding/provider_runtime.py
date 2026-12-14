@@ -60,7 +60,26 @@ from tau_coding.provider_config import (
     validate_huggingface_inference_provider,
     validate_provider_model,
 )
+from tau_coding.session_manager import InferenceProviderMode
 from tau_coding.thinking import ThinkingLevel, normalize_thinking_level, reasoning_effort_for_level
+
+
+def outbound_huggingface_inference_provider(
+    inference_provider: str | None,
+    mode: InferenceProviderMode,
+) -> str | None:
+    """Return the explicit HF suffix to send, excluding automatic observations."""
+    return inference_provider if mode == "fixed" else None
+
+
+def attach_response_headers_observer(
+    provider: ModelProvider,
+    observer: Callable[[Mapping[str, str]], None],
+) -> None:
+    """Attach a host observer when the runtime supports response headers."""
+    setter = getattr(provider, "set_response_headers_observer", None)
+    if callable(setter):
+        setter(observer)
 
 
 class ClosableModelProvider(ModelProvider, Protocol):

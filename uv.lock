@@ -598,11 +598,12 @@ wheels = [
 
 [[package]]
 name = "tau-ai"
-version = "0.4.7"
+version = "0.4.14"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
     { name = "httpx", extra = ["socks"] },
+    { name = "markdown-it-py" },
     { name = "packaging" },
     { name = "pillow" },
     { name = "pydantic" },
@@ -623,6 +624,7 @@ dev = [
 requires-dist = [
     { name = "anyio", specifier = ">=4.0" },
     { name = "httpx", extras = ["socks"], specifier = ">=0.27" },
+    { name = "markdown-it-py", specifier = ">=3" },
     { name = "packaging", specifier = ">=24.0" },
     { name = "pillow", specifier = ">=11.0" },
     { name = "pydantic", specifier = ">=2.11" },

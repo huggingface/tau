@@ -1,7 +1,10 @@
 import asyncio
+import gc
 import re
 import threading
+import weakref
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from datetime import datetime
 from io import StringIO
 from pathlib import Path
@@ -18,6 +21,7 @@ from textual.containers import Container, VerticalScroll
 from textual.content import Content
 from textual.content import Style as TextualStyle
 from textual.geometry import Offset
+from textual.screen import Screen
 from textual.selection import SELECT_ALL, Selection
 from textual.widgets import (
     Collapsible,
@@ -30,7 +34,6 @@ from textual.widgets import (
     TextArea,
 )
 from textual.widgets import Markdown as TextualMarkdown
-from textual.widgets.markdown import MarkdownStream
 
 from conftest import isolate_home
 from tau_agent import (
@@ -53,7 +56,7 @@ from tau_agent import (
     UserMessage,
 )
 from tau_agent.messages import assistant_content
-from tau_agent.provider_events import TextDeltaEvent, ThinkingDeltaEvent
+from tau_agent.provider_events import TextDeltaEvent, ThinkingDeltaEvent, ThinkingEndEvent
 from tau_coding.catalog_loader import user_catalog_path
 from tau_coding.commands import CommandResult
 from tau_coding.credentials import FileCredentialStore, OAuthCredential
@@ -133,6 +136,7 @@ from tau_coding.tui.app import (
     ToolsReferenceScreen,
     TreePickerScreen,
     _activity_prompt_border_color,
+    _collect_garbage_while_idle,
     _completion_selected_render_line,
     _render_activity_indicator,
     _resource_conflict_alert,
@@ -171,6 +175,7 @@ from tau_coding.tui.widgets import (
     SystemPromptSourcesWidget,
     TauMarkdownBlock,
     ThemedMarkdownWidget,
+    TranscriptMarkdownStream,
     TranscriptMessageWidget,
     TranscriptView,
     TranscriptWindowBoundary,
@@ -971,7 +976,7 @@ def test_session_sidebar_brand_includes_current_version() -> None:
 
     console.print(_sidebar_brand(theme=TAU_DARK_THEME))
 
-    assert "τ = 2π  0.4.7" in console.export_text()
+    assert "τ = 2π  0.4.14" in console.export_text()
 
 
 def test_session_sidebar_uses_prominent_title_and_accented_section_headers() -> None:
@@ -1036,13 +1041,12 @@ def test_compact_session_info_renders_sidebar_facts() -> None:
 
     output = console.export_text()
     lines = output.splitlines()
-    provider_line = next(index for index, line in enumerate(lines) if "openai:fake-model" in line)
-    context_line = next(index for index, line in enumerate(lines) if "12k/200k" in line)
-    assert "/workspace/project (--)" in output
+    assert len(lines) == 2
+    assert lines[0].strip() == "/workspace/project (--)"
+    assert lines[1].strip().startswith("openai:fake-model (medium)")
+    assert lines[1].rstrip().endswith("12k/200k")
+    assert len(lines[1].rstrip()) == 120
     assert "context 12k/200k" not in output
-    assert "openai:fake-model" in lines[provider_line]
-    assert "(medium)" in lines[provider_line]
-    assert context_line == provider_line + 1
 
 
 def test_compact_session_info_omits_unavailable_thinking_controls() -> None:
@@ -1108,6 +1112,71 @@ def test_compact_session_info_styles_parent_path_as_metadata() -> None:
     assert str(cwd.spans[0].style) == TAU_DARK_THEME.completion_description
     assert str(cwd.spans[1].style) == TAU_DARK_THEME.prompt_text
     assert str(cwd.spans[2].style) == TAU_DARK_THEME.completion_description
+
+
+def test_git_branch_reruns_git_only_after_head_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from subprocess import CompletedProcess
+
+    from tau_coding.tui import widgets as tui_widgets
+
+    head = tmp_path / ".git" / "HEAD"
+    head.parent.mkdir()
+    head.write_text("ref: refs/heads/main\n", encoding="utf-8")
+    nested = tmp_path / "src"
+    nested.mkdir()
+    branches = iter(["main", "feature"])
+    git_calls: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> CompletedProcess[str]:
+        git_calls.append(args)
+        return CompletedProcess(args, 0, stdout=f"{next(branches)}\n", stderr="")
+
+    monkeypatch.setattr(tui_widgets, "run", fake_run)
+    monkeypatch.setattr(tui_widgets, "_GIT_BRANCH_CACHE", {})
+
+    assert [tui_widgets._git_branch(nested) for _ in range(3)] == ["main"] * 3
+    assert len(git_calls) == 1
+
+    replacement = head.with_name("HEAD.lock")
+    replacement.write_text("ref: refs/heads/feature\n", encoding="utf-8")
+    replacement.replace(head)
+
+    assert tui_widgets._git_branch(nested) == "feature"
+    assert len(git_calls) == 2
+
+
+@pytest.mark.anyio
+async def test_sidebar_usage_updates_keep_resource_lists_mounted(tmp_path: Path) -> None:
+    skill_path = tmp_path / ".agents" / "skills" / "review" / "SKILL.md"
+    skill_path.parent.mkdir(parents=True)
+    skill_path.write_text("# Review\n", encoding="utf-8")
+    session = FakeSession()
+    session.cwd = tmp_path
+    session.skills = (Skill("review", skill_path, "# Review", "Review changes"),)
+    app = TauTuiApp(session)
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        sidebar = app.query_one("#sidebar", SessionSidebar)
+        skill_item = app.query_one("#sidebar-skills-content .sidebar-file-item")
+
+        session.context_token_estimate += 5_000
+        session._session_title = "Renamed mid-turn"
+        sidebar.update_from_session(session, theme=app.tui_settings.resolved_theme)
+        await pilot.pause()
+
+        assert app.query_one("#sidebar-skills-content .sidebar-file-item") is skill_item
+        console = Console(record=True, width=80, file=StringIO())
+        console.print(app.query_one("#sidebar-content", Static).content)
+        assert "Renamed mid-turn" in console.export_text()
+
+        session.skills = ()
+        sidebar.update_from_session(session, theme=app.tui_settings.resolved_theme)
+        await pilot.pause()
+
+        assert not app.query("#sidebar-skills-content .sidebar-file-item")
 
 
 def test_compact_token_count_uses_thousands_suffix() -> None:
@@ -1720,7 +1789,24 @@ async def test_textual_markdown_widget_uses_theme_link_style() -> None:
 
 
 @pytest.mark.anyio
+async def test_transcript_renders_local_file_uris_as_absolute_links() -> None:
+    source = "[doc](file:///tmp/a%20b.md#L2) `[code](file:///tmp/a)` [remote](file://host/a)"
+    app = TauTuiApp(FakeSession([AssistantMessage(content=source)]))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        content = app.query_one(TauMarkdownBlock).content
+
+    assert content.plain == "doc [code](file:///tmp/a) [remote](file://host/a)"
+    assert [
+        span.style.meta["@click"]
+        for span in content.spans
+        if isinstance(span.style, TextualStyle) and "@click" in span.style.meta
+    ] == ["link('/tmp/a%20b.md#L2')"]
+
+
+@pytest.mark.anyio
 async def test_transcript_markdown_paragraphs_keep_bottom_margin() -> None:
+    """Paragraphs stay separated, but the last one adds no trailing blank line."""
     app = TauTuiApp(
         FakeSession([AssistantMessage(content="First paragraph.\n\nSecond paragraph.")]),
     )
@@ -1729,9 +1815,616 @@ async def test_transcript_markdown_paragraphs_keep_bottom_margin() -> None:
         await pilot.pause()
 
         blocks = list(app.query(TauMarkdownBlock))
+        margins = [block.styles.margin.bottom for block in blocks]
+        # One blank row between the paragraphs, none after the final one.
+        paragraph_gap = blocks[1].region.y - blocks[0].region.y
 
     assert len(blocks) == 2
-    assert [block.styles.margin.bottom for block in blocks] == [1, 1]
+    assert margins == [1, 0]
+    assert paragraph_gap == 2
+
+
+@pytest.mark.anyio
+async def test_collapsed_thinking_block_keeps_one_blank_line() -> None:
+    """The hidden placeholder takes one row plus the usual one-row gap."""
+    app = TauTuiApp(
+        FakeSession(
+            [
+                AssistantMessage(
+                    content=[ThinkingContent(thinking="secret plan"), TextContent(text="answer")]
+                )
+            ]
+        )
+    )
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+
+        rows = [
+            widget
+            for widget in app.query(TranscriptMessageWidget)
+            if widget.item.role in {"thinking", "assistant"}
+        ]
+        thinking, assistant = rows
+        gap = assistant.region.y - (thinking.region.y + thinking.region.height)
+
+    assert thinking.selection_text == "Thinking… Press Ctrl+T to show thinking tokens."
+    assert [widget.item.role for widget in rows] == ["thinking", "assistant"]
+    assert gap == 1
+
+
+@pytest.mark.anyio
+async def test_whitespace_only_assistant_blocks_leave_no_transcript_row() -> None:
+    """A blank text block must not become an empty row between tool calls."""
+    app = TauTuiApp(
+        FakeSession(
+            messages=(
+                AssistantMessage(
+                    content=[
+                        TextContent(text="\n\n"),
+                        ToolCall(id="b1", name="bash", arguments={"command": "pytest -q"}),
+                    ]
+                ),
+                ToolResultMessage(tool_call_id="b1", tool_name="bash", content="1 passed"),
+                AssistantMessage(
+                    content=[
+                        TextContent(text="\n\n"),
+                        ToolCall(id="r2", name="read", arguments={"path": "a.py", "offset": 240}),
+                    ]
+                ),
+                ToolResultMessage(tool_call_id="r2", tool_name="read", content="line 240"),
+            )
+        )
+    )
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+
+        rows = [
+            widget
+            for widget in app.query(TranscriptMessageWidget)
+            if widget.item.role in {"assistant", "tool"}
+        ]
+        row_gap = rows[1].region.y - rows[0].region.y
+        row_height = rows[0].region.height
+
+    assert [item.role for item in app.state.items] == ["tool", "tool"]
+    assert [widget.item.role for widget in rows] == ["tool", "tool"]
+    # One blank row between the tool rows, not three.
+    assert row_gap == row_height + 1
+
+
+@pytest.mark.anyio
+async def test_sequential_bash_calls_share_one_transcript_row() -> None:
+    """Bash calls from consecutive tool-only messages read as one run."""
+    app = TauTuiApp(
+        FakeSession(
+            messages=(
+                AssistantMessage(
+                    content=[ToolCall(id="b1", name="bash", arguments={"command": "pytest -q"})]
+                ),
+                ToolResultMessage(tool_call_id="b1", tool_name="bash", content="1 passed"),
+                AssistantMessage(
+                    content=[
+                        TextContent(text="\n\n"),
+                        ToolCall(id="b2", name="bash", arguments={"command": "git status"}),
+                    ]
+                ),
+                ToolResultMessage(tool_call_id="b2", tool_name="bash", content="clean"),
+            )
+        )
+    )
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+
+        rows = [
+            widget for widget in app.query(TranscriptMessageWidget) if widget.item.role == "tool"
+        ]
+
+    assert len(rows) == 1
+    assert len(rows[0].item.tool_batch_items or []) == 2
+
+
+@pytest.mark.anyio
+async def test_thinking_between_tool_calls_keeps_separate_rows() -> None:
+    """A thinking block ends the run: the transcript keeps block order."""
+    app = TauTuiApp(
+        FakeSession(
+            messages=(
+                AssistantMessage(
+                    content=[ToolCall(id="b1", name="bash", arguments={"command": "pytest -q"})]
+                ),
+                ToolResultMessage(tool_call_id="b1", tool_name="bash", content="1 passed"),
+                AssistantMessage(
+                    content=[
+                        ThinkingContent(thinking="now check git"),
+                        ToolCall(id="b2", name="bash", arguments={"command": "git status"}),
+                    ]
+                ),
+                ToolResultMessage(tool_call_id="b2", tool_name="bash", content="clean"),
+            )
+        )
+    )
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+
+        rows = [
+            widget
+            for widget in app.query(TranscriptMessageWidget)
+            if widget.item.role in {"tool", "thinking"}
+        ]
+
+    assert [widget.item.role for widget in rows] == ["tool", "thinking", "tool"]
+    assert all(len(widget.item.tool_batch_items or []) == 0 for widget in rows)
+
+
+@pytest.mark.anyio
+async def test_assistant_prose_between_tool_calls_keeps_separate_rows() -> None:
+    """Narrated steps stay separate blocks, in persisted order."""
+    app = TauTuiApp(
+        FakeSession(
+            messages=(
+                AssistantMessage(
+                    content=[ToolCall(id="b1", name="bash", arguments={"command": "pytest -q"})]
+                ),
+                ToolResultMessage(tool_call_id="b1", tool_name="bash", content="1 passed"),
+                AssistantMessage(
+                    content=[
+                        TextContent(text="Now check the working tree."),
+                        ToolCall(id="b2", name="bash", arguments={"command": "git status"}),
+                    ]
+                ),
+                ToolResultMessage(tool_call_id="b2", tool_name="bash", content="clean"),
+            )
+        )
+    )
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+
+        rows = [
+            widget
+            for widget in app.query(TranscriptMessageWidget)
+            if widget.item.role in {"assistant", "tool"}
+        ]
+
+    assert [widget.item.role for widget in rows] == ["tool", "assistant", "tool"]
+
+
+@pytest.mark.anyio
+async def test_failed_tool_call_ends_the_tool_run() -> None:
+    """A failing call keeps its own block instead of disappearing into a row."""
+    app = TauTuiApp(
+        FakeSession(
+            messages=(
+                AssistantMessage(
+                    content=[ToolCall(id="b1", name="bash", arguments={"command": "pytest -q"})]
+                ),
+                ToolResultMessage(
+                    tool_call_id="b1", tool_name="bash", content="boom", is_error=True
+                ),
+                AssistantMessage(
+                    content=[ToolCall(id="b2", name="bash", arguments={"command": "git status"})]
+                ),
+                ToolResultMessage(tool_call_id="b2", tool_name="bash", content="clean"),
+            )
+        )
+    )
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+
+        rows = [
+            widget for widget in app.query(TranscriptMessageWidget) if widget.item.role == "tool"
+        ]
+
+    assert len(rows) == 2
+    assert [len(widget.item.tool_batch_items or []) for widget in rows] == [0, 0]
+
+
+@pytest.mark.anyio
+async def test_sequential_edits_share_one_file_row() -> None:
+    """Edit runs continue across tool-only messages, results still expandable."""
+    app = TauTuiApp(
+        FakeSession(
+            messages=(
+                AssistantMessage(
+                    content=[
+                        TextContent(text="\n\n"),
+                        ToolCall(
+                            id="w1",
+                            name="edit",
+                            arguments={"path": "a.py", "oldText": "x", "newText": "y"},
+                        ),
+                    ]
+                ),
+                ToolResultMessage(tool_call_id="w1", tool_name="edit", content="patched a"),
+                AssistantMessage(
+                    content=[
+                        TextContent(text="\n\n"),
+                        ToolCall(
+                            id="w2",
+                            name="edit",
+                            arguments={"path": "b.py", "oldText": "p", "newText": "q"},
+                        ),
+                    ]
+                ),
+                ToolResultMessage(tool_call_id="w2", tool_name="edit", content="patched b"),
+            )
+        )
+    )
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+
+        rows = [
+            widget for widget in app.query(TranscriptMessageWidget) if widget.item.role == "tool"
+        ]
+
+    assert len(rows) == 1
+    assert rows[0].item.grouped_tool_calls is not None
+    assert rows[0].selection_text == "→ Edited 2 files\n  - a.py\n  - b.py"
+
+
+@pytest.mark.anyio
+async def test_sequential_reads_share_one_file_row() -> None:
+    """Read runs continue across tool-only messages, keeping their line ranges."""
+    app = TauTuiApp(
+        FakeSession(
+            messages=(
+                AssistantMessage(
+                    content=[
+                        TextContent(text="\n\n"),
+                        ToolCall(
+                            id="r1",
+                            name="read",
+                            arguments={"path": "state.py", "offset": 30, "limit": 130},
+                        ),
+                    ]
+                ),
+                ToolResultMessage(tool_call_id="r1", tool_name="read", content="part one"),
+                AssistantMessage(
+                    content=[
+                        TextContent(text="\n\n"),
+                        ToolCall(
+                            id="r2",
+                            name="read",
+                            arguments={"path": "state.py", "offset": 240, "limit": 260},
+                        ),
+                    ]
+                ),
+                ToolResultMessage(tool_call_id="r2", tool_name="read", content="part two"),
+            )
+        )
+    )
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+
+        rows = [
+            widget for widget in app.query(TranscriptMessageWidget) if widget.item.role == "tool"
+        ]
+
+    assert len(rows) == 1
+    assert rows[0].item.grouped_tool_calls is not None
+    assert rows[0].selection_text == ("→ Read 2 files\n  - state.py:30-159\n  - state.py:240-499")
+
+
+@pytest.mark.anyio
+async def test_tool_run_continues_while_streaming() -> None:
+    """The streaming path groups a run the same way the restored path does."""
+    partial = AssistantMessage()
+
+    def round_events(call_id: str, command: str) -> list[AgentEvent]:
+        return [
+            MessageStartEvent(message=partial),
+            MessageUpdateEvent(
+                message=partial,
+                assistant_message_event=TextDeltaEvent(
+                    content_index=0, delta="\n\n", partial=partial
+                ),
+            ),
+            MessageEndEvent(
+                message=AssistantMessage(
+                    content=[
+                        TextContent(text="\n\n"),
+                        ToolCall(id=call_id, name="bash", arguments={"command": command}),
+                    ]
+                )
+            ),
+            ToolExecutionStartEvent(
+                tool_call_id=call_id, tool_name="bash", args={"command": command}
+            ),
+            ToolExecutionEndEvent(
+                tool_call_id=call_id,
+                tool_name="bash",
+                result=AgentToolResult(content="ok"),
+                is_error=False,
+            ),
+        ]
+
+    app = TauTuiApp(
+        FakeSession(
+            events=[
+                AgentStartEvent(),
+                *round_events("b1", "pytest -q"),
+                *round_events("b2", "git status"),
+                AgentEndEvent(),
+                SessionAgentEndEvent(),
+            ]
+        )
+    )
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await app._run_prompt("stream")
+        await pilot.pause()
+
+        rows = [
+            widget for widget in app.query(TranscriptMessageWidget) if widget.item.role == "tool"
+        ]
+
+    assert len(rows) == 1
+    assert len(rows[0].item.tool_batch_items or []) == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("bash", {"command": "cmd"}),
+        ("read", {"path": "file.py"}),
+        ("edit", {"path": "file.py", "oldText": "x", "newText": "y"}),
+        ("write", {"path": "file.py", "content": "x"}),
+    ],
+)
+@pytest.mark.anyio
+async def test_tool_run_stops_at_the_row_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    arguments: dict[str, str],
+) -> None:
+    """A long run starts a fresh block, for file groups as well as batches."""
+    monkeypatch.setattr("tau_coding.tui.state.TOOL_RUN_ROW_LIMIT", 2)
+    messages: list[AssistantMessage | ToolResultMessage] = []
+    for index in range(3):
+        call_arguments = {
+            key: (f"cmd {index}" if key == "command" else f"f{index}.py")
+            if key in {"command", "path"}
+            else value
+            for key, value in arguments.items()
+        }
+        messages.append(
+            AssistantMessage(
+                content=[ToolCall(id=f"c{index}", name=tool_name, arguments=call_arguments)]
+            )
+        )
+        messages.append(
+            ToolResultMessage(tool_call_id=f"c{index}", tool_name=tool_name, content="ok")
+        )
+    app = TauTuiApp(FakeSession(messages=tuple(messages)))
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+
+        rows = [
+            widget for widget in app.query(TranscriptMessageWidget) if widget.item.role == "tool"
+        ]
+
+    def row_count(item: ChatItem) -> int:
+        if item.grouped_tool_calls is not None:
+            return len(item.grouped_tool_calls)
+        if item.tool_batch_items is not None:
+            return len(item.tool_batch_items)
+        return 1
+
+    assert [row_count(widget.item) for widget in rows] == [2, 1]
+
+
+@pytest.mark.anyio
+async def test_failed_edit_ends_the_tool_run() -> None:
+    """Edit runs split on failure too, matching bash and read runs."""
+    app = TauTuiApp(
+        FakeSession(
+            messages=(
+                AssistantMessage(
+                    content=[
+                        ToolCall(
+                            id="w1",
+                            name="edit",
+                            arguments={"path": "a.py", "oldText": "x", "newText": "y"},
+                        )
+                    ]
+                ),
+                ToolResultMessage(
+                    tool_call_id="w1", tool_name="edit", content="boom", is_error=True
+                ),
+                AssistantMessage(
+                    content=[
+                        ToolCall(
+                            id="w2",
+                            name="edit",
+                            arguments={"path": "b.py", "oldText": "x", "newText": "y"},
+                        )
+                    ]
+                ),
+                ToolResultMessage(tool_call_id="w2", tool_name="edit", content="patched"),
+            )
+        )
+    )
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+
+        rows = [
+            widget for widget in app.query(TranscriptMessageWidget) if widget.item.role == "tool"
+        ]
+
+    assert len(rows) == 2
+    assert all(widget.item.grouped_tool_calls is None for widget in rows)
+
+
+@pytest.mark.anyio
+async def test_whitespace_only_thinking_keeps_the_tool_run() -> None:
+    """Blank thinking blocks are invisible: no row, no run boundary."""
+    app = TauTuiApp(
+        FakeSession(
+            messages=(
+                AssistantMessage(
+                    content=[
+                        ThinkingContent(thinking="\n\n"),
+                        ToolCall(id="b1", name="bash", arguments={"command": "pytest -q"}),
+                    ]
+                ),
+                ToolResultMessage(tool_call_id="b1", tool_name="bash", content="1 passed"),
+                AssistantMessage(
+                    content=[
+                        ThinkingContent(thinking="\n\n"),
+                        ToolCall(id="b2", name="bash", arguments={"command": "git status"}),
+                    ]
+                ),
+                ToolResultMessage(tool_call_id="b2", tool_name="bash", content="clean"),
+            )
+        )
+    )
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+
+        rows = [
+            widget
+            for widget in app.query(TranscriptMessageWidget)
+            if widget.item.role in {"thinking", "tool"}
+        ]
+
+    assert [item.role for item in app.state.items] == ["tool"]
+    assert [widget.item.role for widget in rows] == ["tool"]
+    assert len(rows[0].item.tool_batch_items or []) == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("show_thinking", [False, True], ids=["collapsed", "expanded"])
+async def test_streamed_blank_thinking_before_text_leaves_no_provisional_row(
+    show_thinking: bool,
+) -> None:
+    partial = AssistantMessage()
+    app = TauTuiApp(
+        FakeSession(
+            events=[
+                AgentStartEvent(),
+                MessageStartEvent(message=partial),
+                MessageUpdateEvent(
+                    message=partial,
+                    assistant_message_event=ThinkingDeltaEvent(
+                        content_index=0, delta="\n\n", partial=partial
+                    ),
+                ),
+                MessageUpdateEvent(
+                    message=partial,
+                    assistant_message_event=ThinkingEndEvent(
+                        content_index=0, content="\n\n", partial=partial
+                    ),
+                ),
+                MessageUpdateEvent(
+                    message=partial,
+                    assistant_message_event=TextDeltaEvent(
+                        content_index=1, delta="answer", partial=partial
+                    ),
+                ),
+                MessageEndEvent(
+                    message=AssistantMessage(
+                        content=[ThinkingContent(thinking="\n\n"), TextContent(text="answer")]
+                    )
+                ),
+                AgentEndEvent(),
+                SessionAgentEndEvent(),
+            ]
+        )
+    )
+
+    async with app.run_test() as pilot:
+        if show_thinking:
+            await pilot.press("ctrl+t")
+        await app._run_prompt("stream")
+        await pilot.pause()
+
+        transcript = app.query_one("#transcript", TranscriptView)
+        rows = [
+            widget
+            for widget in transcript.children
+            if isinstance(widget, TranscriptMessageWidget | StreamingTranscriptMessageWidget)
+        ]
+        assert [(item.role, item.text) for item in app.state.items] == [("assistant", "answer")]
+        assert [(widget.item.role, widget.selection_text) for widget in rows] == [
+            ("assistant", "answer")
+        ]
+        assert rows[0].item is app.state.items[0]
+        assert transcript._active_message_widgets == []
+        assert transcript._window_end == len(app.state.items)
+
+
+def test_tool_run_does_not_absorb_always_visible_rows() -> None:
+    """Typed terminal rows keep their own block; their output is always shown."""
+    state = TuiState()
+    state.add_item("tool", "$ ls", always_show_tool_result=True)
+
+    state.add_tool_call(
+        ToolCall(id="b1", name="bash", arguments={"command": "ls"}),
+        allows_tool_continuation=True,
+    )
+
+    assert len(state.items) == 2
+    assert state.items[-1].tool_batch_items is None
+
+
+@pytest.mark.anyio
+async def test_whitespace_only_streamed_text_leaves_no_blank_block() -> None:
+    """Streamed blank text must not leave a provisional widget behind."""
+    partial = AssistantMessage()
+    session = FakeSession(
+        events=[
+            AgentStartEvent(),
+            MessageStartEvent(message=partial),
+            MessageUpdateEvent(
+                message=partial,
+                assistant_message_event=TextDeltaEvent(
+                    content_index=0, delta="\n\n", partial=partial
+                ),
+            ),
+            MessageEndEvent(
+                message=AssistantMessage(
+                    content=[
+                        TextContent(text="\n\n"),
+                        ToolCall(id="read-1", name="read", arguments={"path": "a.py"}),
+                    ]
+                )
+            ),
+            ToolExecutionStartEvent(tool_call_id="read-1", tool_name="read", args={"path": "a.py"}),
+            ToolExecutionEndEvent(
+                tool_call_id="read-1",
+                tool_name="read",
+                result=AgentToolResult(content="data"),
+                is_error=False,
+            ),
+            AgentEndEvent(),
+            SessionAgentEndEvent(),
+        ]
+    )
+    app = TauTuiApp(session)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await app._run_prompt("stream")
+        await pilot.pause()
+
+        rows = [
+            widget
+            for widget in app.query(TranscriptMessageWidget)
+            if widget.item.role in {"assistant", "tool"}
+        ]
+
+    assert [item.role for item in app.state.items] == ["tool"]
+    assert [widget.item.role for widget in rows] == ["tool"]
 
 
 def test_system_prompt_markdown_highlights_markup_tags_as_inline_code() -> None:
@@ -2306,9 +2999,10 @@ async def test_batched_reads_share_one_live_transcript_row() -> None:
 
         await pilot.press("ctrl+o")
         await pilot.pause()
-        assert tool_widgets[0].selection_text == "→ read a.py\n→ read b.py"
-        assert "one" not in tool_widgets[0].selection_text
-        assert "two" not in tool_widgets[0].selection_text
+        # Expanding a read run shows the previewed result of each member.
+        assert tool_widgets[0].selection_text == (
+            "→ read a.py\n\n✓ read\none\n\n→ read b.py\n\n✓ read\ntwo"
+        )
 
 
 @pytest.mark.anyio
@@ -2352,11 +3046,10 @@ async def test_mixed_tool_batch_uses_one_widget_and_expands_each_row() -> None:
 
         assert widget.selection_text == (
             "→ Doing thing one\n$ echo one\n\n✓ bash\none\n\n"
-            "→ read a.py\n→ read b.py\n\n"
+            "→ read a.py\n\n✓ read\nalpha\n\n"
+            "→ read b.py\n\n✓ read\nbeta\n\n"
             "→ Doing thing two\n$ echo two\n\n✓ bash\ntwo"
         )
-        assert "alpha" not in widget.selection_text
-        assert "beta" not in widget.selection_text
 
 
 @pytest.mark.anyio
@@ -2402,6 +3095,58 @@ async def test_tool_completion_updates_row_without_redrawing_history() -> None:
         assert tool_widget.styles.border_left[1] != pending_border_color
         assert "✓ read" in tool_widget.selection_text
         assert "contents" in tool_widget.selection_text
+
+
+@pytest.mark.anyio
+async def test_rows_after_streamed_assistant_reply_do_not_redraw_history() -> None:
+    app = TauTuiApp(FakeSession(messages=[UserMessage(content="earlier")]))
+
+    async def stream(event: AgentEvent) -> None:
+        app.adapter.apply(event)
+        await app._apply_streaming_transcript_event(event)
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        transcript = app.query_one("#transcript", TranscriptView)
+        history_widget = next(
+            widget for widget in app.query(TranscriptMessageWidget) if widget.item.text == "earlier"
+        )
+        redraws = 0
+        original_redraw = transcript._redraw
+
+        def counting_redraw(*, scroll_end: bool, preserve_window: bool = False) -> None:
+            nonlocal redraws
+            redraws += 1
+            original_redraw(scroll_end=scroll_end, preserve_window=preserve_window)
+
+        transcript._redraw = counting_redraw  # type: ignore[method-assign]
+        partial = AssistantMessage()
+        await stream(MessageStartEvent(message=partial))
+        await stream(
+            MessageUpdateEvent(
+                message=partial,
+                assistant_message_event=TextDeltaEvent(
+                    content_index=0, delta="Let me check.", partial=partial
+                ),
+            )
+        )
+        await stream(MessageEndEvent(message=AssistantMessage(content="Let me check.")))
+        await stream(
+            ToolExecutionStartEvent(
+                tool_call_id="call-1",
+                tool_name="read",
+                args={"path": "README.md"},
+            )
+        )
+        await app._append_optimistic_user_message("next prompt")
+        await pilot.pause()
+
+        assert redraws == 0
+        assert history_widget.parent is transcript
+        assert transcript._window_end == len(app.state.items)
+        assert any(
+            "next prompt" in widget.selection_text for widget in app.query(TranscriptMessageWidget)
+        )
 
 
 @pytest.mark.anyio
@@ -2459,6 +3204,102 @@ async def test_long_transcript_mounts_bounded_latest_window_and_pages_earlier(
             "later",
         }
         assert len(transcript._item_widgets) == 6
+
+
+@pytest.mark.anyio
+async def test_tool_only_message_keeps_a_paged_back_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ending a tool-only message must not remount the window under the user."""
+    from tau_coding.tui import widgets as tui_widgets
+
+    monkeypatch.setattr(tui_widgets, "TRANSCRIPT_WINDOW_ITEMS", 6)
+    monkeypatch.setattr(tui_widgets, "TRANSCRIPT_WINDOW_PAGE_ITEMS", 2)
+    monkeypatch.setattr(tui_widgets, "TRANSCRIPT_WINDOW_OVERSCAN_ITEMS", 0)
+    app = TauTuiApp(
+        FakeSession(messages=[UserMessage(content=f"message {index}") for index in range(12)])
+    )
+
+    async with app.run_test(size=(60, 20)) as pilot:
+        await pilot.pause()
+        transcript = app.query_one("#transcript", TranscriptView)
+        transcript.scroll_to(y=0, animate=False, immediate=True)
+        await pilot.pause()
+        await pilot.pause()
+        window = (transcript._window_start, transcript._window_end)
+        assert window == (4, 10)
+        scroll_y = transcript.scroll_y
+        assert scroll_y > 0
+
+        # A tool-only message streams a blank buffer, then ends with a call.
+        partial = AssistantMessage()
+        for event in (
+            MessageStartEvent(message=partial),
+            MessageUpdateEvent(
+                message=partial,
+                assistant_message_event=TextDeltaEvent(
+                    content_index=0, delta="\n\n", partial=partial
+                ),
+            ),
+            MessageEndEvent(
+                message=AssistantMessage(
+                    content=[
+                        TextContent(text="\n\n"),
+                        ToolCall(id="b1", name="bash", arguments={"command": "ls"}),
+                    ]
+                )
+            ),
+        ):
+            app.adapter.apply(event)
+            await app._apply_streaming_transcript_event(event)
+        await pilot.pause()
+
+        assert (transcript._window_start, transcript._window_end) == window
+        assert transcript.scroll_y == scroll_y
+        # Still paged in the middle: the "later" sentinel proves the window did
+        # not advance to the newest items.
+        assert {boundary.direction for boundary in app.query(TranscriptWindowBoundary)} == {
+            "earlier",
+            "later",
+        }
+
+
+@pytest.mark.anyio
+async def test_tool_only_message_discard_keeps_window_end_within_items() -> None:
+    """Discarding a tool-only message's provisional thinking keeps the window exact."""
+    app = TauTuiApp(FakeSession(messages=[UserMessage(content="hi")]))
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        transcript = app.query_one("#transcript", TranscriptView)
+
+        # A tool-only message streams a whitespace-only thinking fragment, then
+        # ends with a call and no visible blocks.
+        partial = AssistantMessage()
+        for event in (
+            MessageStartEvent(message=partial),
+            MessageUpdateEvent(
+                message=partial,
+                assistant_message_event=ThinkingDeltaEvent(
+                    content_index=0, delta="\n\n", partial=partial
+                ),
+            ),
+            MessageEndEvent(
+                message=AssistantMessage(
+                    content=[
+                        ThinkingContent(thinking="\n\n"),
+                        ToolCall(id="b1", name="bash", arguments={"command": "ls"}),
+                    ]
+                )
+            ),
+        ):
+            app.adapter.apply(event)
+            await app._apply_streaming_transcript_event(event)
+        await pilot.pause()
+
+        # The provisional thinking item is deleted at MessageEnd, so the window
+        # end must not keep counting it.
+        assert transcript._window_end == len(app.state.items)
 
 
 @pytest.mark.anyio
@@ -2803,6 +3644,55 @@ async def test_tui_message_start_does_not_mount_empty_assistant_message() -> Non
 
 
 @pytest.mark.anyio
+async def test_transcript_markdown_stream_coalesces_fragments_between_flushes() -> None:
+    class RecordingMarkdown:
+        def __init__(self) -> None:
+            self.appends: list[str] = []
+
+        async def append(self, markdown: str) -> None:
+            self.appends.append(markdown)
+
+    markdown = RecordingMarkdown()
+    stream = TranscriptMarkdownStream(markdown, interval=60)  # type: ignore[arg-type]
+
+    await stream.write("first ")
+    await asyncio.sleep(0)
+    for word in ("a ", "burst ", "of ", "tokens"):
+        await stream.write(word)
+    await asyncio.sleep(0)
+    # The first fragment shows at once; the rest wait out the interval.
+    assert markdown.appends == ["first "]
+
+    await stream.stop()
+    assert markdown.appends == ["first ", "a burst of tokens"]
+
+
+@pytest.mark.anyio
+async def test_transcript_markdown_stream_stop_lets_an_append_in_flight_finish() -> None:
+    release = asyncio.Event()
+    events: list[tuple[str, str]] = []
+
+    class SlowMarkdown:
+        async def append(self, markdown: str) -> None:
+            events.append(("start", markdown))
+            await release.wait()
+            events.append(("end", markdown))
+
+    stream = TranscriptMarkdownStream(SlowMarkdown(), interval=60)  # type: ignore[arg-type]
+    await stream.write("one ")
+    for _ in range(3):
+        await asyncio.sleep(0)
+    await stream.write("two")
+    stopping = asyncio.create_task(stream.stop())
+    for _ in range(3):
+        await asyncio.sleep(0)
+    release.set()
+    await stopping
+
+    assert events == [("start", "one "), ("end", "one "), ("start", "two"), ("end", "two")]
+
+
+@pytest.mark.anyio
 async def test_tui_streaming_deltas_update_active_message_without_full_refresh() -> None:
     partial = AssistantMessage()
     session = FakeSession(
@@ -2831,7 +3721,7 @@ async def test_tui_streaming_deltas_update_active_message_without_full_refresh()
     full_stream_updates: list[str] = []
     original_replace_text = StreamingTranscriptMessageWidget.replace_text
     original_stream_update = StreamingTranscriptMessageWidget.update
-    original_stream_write = MarkdownStream.write
+    original_stream_write = TranscriptMarkdownStream.write
 
     def tracking_stream_update(
         self: StreamingTranscriptMessageWidget,
@@ -2841,7 +3731,7 @@ async def test_tui_streaming_deltas_update_active_message_without_full_refresh()
             full_stream_updates.append(markdown)
         return original_stream_update(self, markdown)
 
-    async def tracking_stream_write(self: MarkdownStream, fragment: str) -> None:
+    async def tracking_stream_write(self: TranscriptMarkdownStream, fragment: str) -> None:
         stream_writes.append(fragment)
         await original_stream_write(self, fragment)
 
@@ -2854,7 +3744,7 @@ async def test_tui_streaming_deltas_update_active_message_without_full_refresh()
 
     StreamingTranscriptMessageWidget.replace_text = tracking_replace_text  # type: ignore[method-assign]
     StreamingTranscriptMessageWidget.update = tracking_stream_update  # type: ignore[method-assign]
-    MarkdownStream.write = tracking_stream_write  # type: ignore[method-assign]
+    TranscriptMarkdownStream.write = tracking_stream_write  # type: ignore[method-assign]
     full_refreshes = 0
 
     original_refresh = app._refresh
@@ -2877,7 +3767,7 @@ async def test_tui_streaming_deltas_update_active_message_without_full_refresh()
     finally:
         StreamingTranscriptMessageWidget.replace_text = original_replace_text  # type: ignore[method-assign]
         StreamingTranscriptMessageWidget.update = original_stream_update  # type: ignore[method-assign]
-        MarkdownStream.write = original_stream_write  # type: ignore[method-assign]
+        TranscriptMarkdownStream.write = original_stream_write  # type: ignore[method-assign]
 
     assert full_refreshes == 1
     assert stream_writes == ["alpha ", "beta"]
@@ -2922,6 +3812,50 @@ async def test_tui_submit_prompt_optimistically_appends_user_message_without_ful
     assert session.prompt_texts == ["New prompt"]
     assert user_messages == ["Earlier 0", "Earlier 1", "Earlier 2", "New prompt"]
     assert transcript_lines.count("New prompt") == 1
+
+
+@pytest.mark.anyio
+async def test_second_prompt_before_first_frame_queues_instead_of_cancelling() -> None:
+    """A submission racing the reserved prompt must queue, not replace it."""
+
+    class YieldingFakeSession(FakeSession):
+        # Yield control after every event so a second submission observes the
+        # running state instead of racing a turn that completes instantly.
+        async def prompt(self, text: str, **kwargs: object) -> AsyncIterator[AgentEvent]:
+            async for event in super().prompt(text, **kwargs):
+                yield event
+                await asyncio.sleep(0)
+
+    session = YieldingFakeSession(
+        events=[
+            AgentStartEvent(),
+            MessageEndEvent(message=UserMessage(content="first")),
+            AgentEndEvent(),
+        ]
+    )
+    app = TauTuiApp(session)
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.text = "first"
+        first = asyncio.create_task(app._submit_prompt_from_editor(streaming_behavior="steer"))
+        while app._pending_prompt_run_id is None:
+            await asyncio.sleep(0)
+        prompt.text = "second"
+        second = asyncio.create_task(app._submit_prompt_from_editor(streaming_behavior="steer"))
+
+        for _ in range(100):
+            if first.done() and second.done() and app._pending_prompt_run_id is None:
+                break
+            await pilot.pause()
+        await pilot.pause()
+
+    # Both prompts reach the session: the first was never cancelled, and the
+    # second was queued against the running turn instead of replacing it.
+    assert session.prompt_texts == ["first", "second"]
+    assert session.streaming_behaviors == [None, "steer"]
+    assert app._optimistic_user_messages == []
+    assert app._pending_prompt_run_id is None
 
 
 @pytest.mark.anyio
@@ -3300,6 +4234,33 @@ def test_activity_indicator_keeps_running_animation_in_shell_mode() -> None:
     assert rendered.plain != "$"
 
 
+def test_activity_indicator_cycles_spinner_in_place_of_tau() -> None:
+    theme = TAU_DARK_THEME
+
+    frames = [
+        _render_activity_indicator(theme, frame=frame, running=True).plain
+        for frame in range(len(tui_app.ACTIVITY_SPINNER_FRAMES) + 1)
+    ]
+
+    assert frames == ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷", "⣾"]
+    assert all(len(frame) == 1 for frame in frames)
+
+
+def test_activity_indicator_spinner_breathes_between_accent_and_background() -> None:
+    theme = TAU_DARK_THEME
+    half_cycle = tui_app.ACTIVITY_COLOR_FADE_STEPS // 2
+
+    peak = _render_activity_indicator(theme, frame=0, running=True)
+    dimmest = _render_activity_indicator(theme, frame=half_cycle, running=True)
+    looped = _render_activity_indicator(
+        theme, frame=tui_app.ACTIVITY_COLOR_FADE_STEPS, running=True
+    )
+
+    assert peak.style == f"bold {theme.accent}"
+    assert dimmest.style != peak.style
+    assert looped.style == peak.style
+
+
 def test_activity_prompt_border_uses_tool_running_color_in_shell_mode() -> None:
     theme = TAU_LIGHT_THEME
 
@@ -3445,6 +4406,16 @@ async def test_tui_prompt_grows_to_six_lines_then_scrolls() -> None:
         await pilot.pause()
         assert prompt.size.height == 6
         assert prompt.max_scroll_y > 0
+
+
+@pytest.mark.anyio
+async def test_tui_compact_session_info_sits_directly_below_prompt() -> None:
+    app = TauTuiApp(FakeSession())
+
+    async with app.run_test(size=(120, 30)):
+        prompt_row = app.query_one("#prompt-row")
+        compact_info = app.query_one("#compact-session-info")
+        assert compact_info.region.y == prompt_row.region.bottom
 
 
 @pytest.mark.anyio
@@ -4535,10 +5506,10 @@ async def test_tui_app_shows_activity_indicator_while_running() -> None:
 
         assert not app.query("#status")
         assert not app.query("#activity-status")
-        assert prompt.styles.border_left[1].hex.lower() == "#2d3748"
-        assert prompt.styles.border_top[0] == ""
+        assert prompt.styles.border_top == ("solid", Color.parse("#2d3748"))
+        assert prompt.styles.border_bottom == ("solid", Color.parse("#2d3748"))
+        assert prompt.styles.border_left[0] == ""
         assert prompt.styles.border_right[0] == ""
-        assert prompt.styles.border_bottom[0] == ""
         assert indicator.render().plain == "τ"
 
         app.adapter.apply(AgentStartEvent())
@@ -4546,19 +5517,19 @@ async def test_tui_app_shows_activity_indicator_while_running() -> None:
 
         assert pytest.approx(tui_app.ACTIVITY_TICK_SECONDS) == 0.15
         assert tui_app.ACTIVITY_COLOR_FADE_STEPS == 24
-        assert prompt.styles.border_left[1].hex.lower() == "#2d3748"
-        assert indicator.render().plain.startswith("■")
+        assert prompt.styles.border_top[1].hex.lower() == "#2d3748"
+        assert indicator.render().plain == "⣾"
 
         app._tick_activity()
 
-        assert prompt.styles.border_left[1].hex.lower() == "#2d3748"
-        assert indicator.render().plain.splitlines()[1] == "■"
+        assert prompt.styles.border_top[1].hex.lower() == "#2d3748"
+        assert indicator.render().plain == "⣽"
 
         app.adapter.apply(AgentEndEvent())
         app._refresh()
 
         assert not app.query("#status")
-        assert prompt.styles.border_left[1].hex.lower() == "#2d3748"
+        assert prompt.styles.border_top[1].hex.lower() == "#2d3748"
         assert indicator.render().plain == "τ"
 
 
@@ -4589,6 +5560,151 @@ async def test_tui_app_updates_terminal_title_for_running_and_named_session() ->
         assert writes[-1] == "\x1b]0;τ | ship notes\x07"
 
     assert writes[-1] == "\x1b]0;τ\x07"
+
+
+@pytest.mark.anyio
+async def test_submitted_prompt_is_painted_before_session_prompt_runs() -> None:
+    frames = 0
+    frames_at_prompt_start: list[int] = []
+
+    class PaintCheckingSession(FakeSession):
+        async def prompt(
+            self,
+            text: str,
+            *,
+            streaming_behavior: str | None = None,
+            source: str = "interactive",
+            custom_type: str | None = None,
+            details: dict[str, object] | None = None,
+        ) -> AsyncIterator[AgentEvent]:
+            frames_at_prompt_start.append(frames)
+            async for event in super().prompt(
+                text,
+                streaming_behavior=streaming_behavior,
+                source=source,
+                custom_type=custom_type,
+                details=details,
+            ):
+                yield event
+
+    session = PaintCheckingSession(events=[AgentStartEvent(), AgentEndEvent()])
+    app = TauTuiApp(session)
+    # `App.run` installs Textual's eager task factory but `run_test` does not.
+    loop = asyncio.get_running_loop()
+    previous_task_factory = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            original_display = app._display
+
+            def counting_display(screen: Screen[object], renderable: object) -> None:
+                nonlocal frames
+                frames += 1
+                original_display(screen, renderable)  # type: ignore[arg-type]
+
+            app._display = counting_display  # type: ignore[method-assign]
+            await app._submit_prompt("paint me first")
+            worker = app._prompt_worker
+            assert worker is not None
+
+            # Textual starts workers eagerly; the run must still wait for a paint.
+            assert frames_at_prompt_start == []
+            await worker.wait()
+
+            assert session.prompt_texts == ["paint me first"]
+            assert frames_at_prompt_start[0] >= 1
+    finally:
+        loop.set_task_factory(previous_task_factory)
+
+
+@pytest.mark.anyio
+async def test_deferred_update_check_runs_after_mount_and_shows_notice() -> None:
+    release_check = threading.Event()
+    check_threads: list[str] = []
+
+    def slow_update_check() -> str | None:
+        check_threads.append(threading.current_thread().name)
+        release_check.wait(timeout=5)
+        return "Tau 9.9.9 is available (installed: 0.1.0). Run `tau update` to upgrade."
+
+    app = TauTuiApp(FakeSession(), deferred_update_notice=slow_update_check)
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        # The UI is interactive while the check is still waiting on the network.
+        assert app.query_one(PromptInput).has_focus
+        assert not any(item.highlight == "update" for item in app.state.items)
+
+        release_check.set()
+        for _ in range(50):
+            if any(item.highlight == "update" for item in app.state.items):
+                break
+            await asyncio.sleep(0.01)
+        await pilot.pause()
+
+        assert check_threads and check_threads[0] != threading.main_thread().name
+        assert any(
+            "Tau 9.9.9 is available" in widget.selection_text
+            for widget in app.query(TranscriptMessageWidget)
+        )
+
+
+@pytest.mark.anyio
+async def test_tui_app_activity_ticks_do_not_reread_session_title() -> None:
+    class CountingTitleSession(FakeSession):
+        title_reads = 0
+
+        @property
+        def session_title(self) -> str | None:
+            type(self).title_reads += 1
+            return self._session_title
+
+    session = CountingTitleSession()
+    session._session_title = "build notes"
+    app = TauTuiApp(session)
+    writes: list[str] = []
+    app._terminal_title = TerminalTitleController(enabled=True, writer=writes.append)
+
+    async with app.run_test():
+        app.adapter.apply(AgentStartEvent())
+        app._refresh()
+        reads_before_ticks = CountingTitleSession.title_reads
+
+        for _ in range(5):
+            app._tick_activity()
+
+        assert CountingTitleSession.title_reads == reads_before_ticks
+        assert writes[-1] == "\x1b]0;⠴ τ | build notes\x07"
+
+
+@pytest.mark.anyio
+async def test_submitted_prompt_runs_under_real_app_run_loop() -> None:
+    session = FakeSession(events=[AgentStartEvent(), AgentEndEvent()])
+    app = TauTuiApp(session)
+    worker_states: list[str] = []
+
+    async def drive(pilot: object) -> None:
+        del pilot
+        await app._submit_prompt("real run loop")
+        worker = app._prompt_worker
+        assert worker is not None
+        with suppress(Exception):
+            await worker.wait()
+        worker_states.append(worker.state.name)
+        app.exit()
+
+    # `run_test` sets up app internals that `tau` never has; `run_async` is
+    # the path the CLI uses.
+    loop = asyncio.get_running_loop()
+    previous_task_factory = loop.get_task_factory()
+    try:
+        await app.run_async(headless=True, auto_pilot=drive)
+    finally:
+        loop.set_task_factory(previous_task_factory)
+
+    assert worker_states == ["SUCCESS"]
+    assert session.prompt_texts == ["real run loop"]
 
 
 @pytest.mark.anyio
@@ -4629,6 +5745,56 @@ async def test_tui_app_notifies_when_agent_settles_while_unfocused() -> None:
         app.on_app_focus()
         await app._run_prompt("focused again")
         assert writes == ["\x1b]9;Tau turn finished\x07"]
+
+
+def test_collect_garbage_while_idle_frees_cycles_frozen_by_an_earlier_call() -> None:
+    class Node:
+        partner: object = None
+
+    node = Node()
+    node.partner = node
+    ref = weakref.ref(node)
+    try:
+        _collect_garbage_while_idle()
+        assert gc.get_freeze_count() > 0
+        del node
+        _collect_garbage_while_idle()
+        assert ref() is None
+    finally:
+        gc.unfreeze()
+
+
+@pytest.mark.anyio
+async def test_tui_app_collects_garbage_at_startup_and_when_agent_settles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class SettledSession(FakeSession):
+        async def prompt(
+            self,
+            text: str,
+            *,
+            streaming_behavior: str | None = None,
+            source: str = "interactive",
+            custom_type: str | None = None,
+            details: dict[str, object] | None = None,
+        ) -> AsyncIterator[CodingSessionEvent]:
+            del streaming_behavior, source, custom_type, details
+            self.prompt_texts.append(text)
+            yield AgentStartEvent()
+            yield AgentEndEvent()
+            yield AgentSettledEvent()
+
+    collections: list[None] = []
+    monkeypatch.setattr(tui_app, "_collect_garbage_while_idle", lambda: collections.append(None))
+    app = TauTuiApp(SettledSession())
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert len(collections) == 1
+
+        await app._run_prompt("hello")
+        await pilot.pause()
+        assert len(collections) == 2
 
 
 @pytest.mark.anyio
@@ -4685,10 +5851,10 @@ async def test_tui_app_clears_activity_status_on_error() -> None:
 
         assert not app.query("#status")
         assert not app.query("#activity-status")
-        assert prompt.styles.border_left[1].hex.lower() == "#2d3748"
-        assert prompt.styles.border_top[0] == ""
+        assert prompt.styles.border_top == ("solid", Color.parse("#2d3748"))
+        assert prompt.styles.border_bottom == ("solid", Color.parse("#2d3748"))
+        assert prompt.styles.border_left[0] == ""
         assert prompt.styles.border_right[0] == ""
-        assert prompt.styles.border_bottom[0] == ""
         assert indicator.render().plain == "τ"
 
 
@@ -10484,6 +11650,59 @@ async def test_tui_resume_refreshes_context_after_session_swap() -> None:
 
 
 @pytest.mark.anyio
+async def test_tui_resume_updates_cwd_before_restoring_relative_skill_read(
+    tmp_path: Path,
+) -> None:
+    source_cwd = tmp_path / "source"
+    destination_cwd = tmp_path / "destination"
+    source_cwd.mkdir()
+    destination_cwd.mkdir()
+    skill_path = destination_cwd / ".agents" / "skills" / "review" / "SKILL.md"
+
+    class CrossProjectSession(FakeSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cwd = source_cwd
+            self.skills = ()
+
+        async def resume(self, session_id: str) -> str:
+            self.cwd = destination_cwd
+            self.skills = (Skill(name="review", path=skill_path, content="# Review"),)
+            self.messages = (
+                AssistantMessage(
+                    content=assistant_content(
+                        "Reading skill.",
+                        [
+                            ToolCall(
+                                id="call-1",
+                                name="read",
+                                arguments={"path": ".agents/skills/review/SKILL.md"},
+                            )
+                        ],
+                    )
+                ),
+                ToolResultMessage(
+                    tool_call_id="call-1",
+                    tool_name="read",
+                    content=[TextContent(text="# Review")],
+                ),
+            )
+            return f"Resumed session: {session_id}"
+
+    app = TauTuiApp(CrossProjectSession())
+    app._refresh = lambda: None  # type: ignore[method-assign]
+    app._notify = lambda *args, **kwargs: None  # type: ignore[method-assign]
+
+    await app._resume_session("destination-session")
+
+    assert app.state.cwd == destination_cwd
+    assert [(item.role, item.text) for item in app.state.items] == [
+        ("assistant", "Reading skill."),
+        ("skill", "Loading skill: review"),
+    ]
+
+
+@pytest.mark.anyio
 async def test_tui_app_shows_startup_update_notice_first_in_bright_yellow() -> None:
     session = FakeSession(messages=[UserMessage(content="Earlier prompt")])
     app = TauTuiApp(
@@ -10577,7 +11796,15 @@ async def test_tui_app_runs_initial_prompt() -> None:
     assert any(item.role == "user" and item.text == "explain this repo" for item in app.state.items)
 
 
-def test_huggingface_startup_route_prefers_resumed_session_pin(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("mode", "expected_outbound_route"),
+    [("automatic", None), ("fixed", "fireworks-ai")],
+)
+def test_huggingface_tui_resume_uses_only_fixed_route(
+    tmp_path: Path,
+    mode: str,
+    expected_outbound_route: str | None,
+) -> None:
     provider = OpenAICompatibleProviderConfig(
         name="huggingface",
         models=("zai-org/GLM-5.2",),
@@ -10595,9 +11822,18 @@ def test_huggingface_startup_route_prefers_resumed_session_pin(tmp_path: Path) -
         updated_at=1.0,
         provider_name="huggingface",
         inference_provider="fireworks-ai",
+        inference_provider_mode=mode,  # type: ignore[arg-type]
     )
 
-    assert tui_app._startup_inference_provider(selection, record) == "fireworks-ai"
+    observed = tui_app._startup_inference_provider(selection, record)
+    observed_mode = tui_app._startup_inference_provider_mode(selection, record)
+
+    assert observed == "fireworks-ai"
+    assert observed_mode == mode
+    assert (
+        tui_app.outbound_huggingface_inference_provider(observed, observed_mode)
+        == expected_outbound_route
+    )
     assert tui_app._startup_inference_provider(selection, None) == "deepinfra"
 
 

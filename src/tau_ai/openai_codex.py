@@ -13,6 +13,7 @@ import httpx
 from tau_agent.messages import (
     AgentMessage,
     AssistantMessage,
+    CustomMessage,
     ImageContent,
     TextContent,
     ThinkingContent,
@@ -445,7 +446,7 @@ def _messages_to_responses_input(
     items: list[JSONValue] = []
     assistant_index = 0
     for message in messages:
-        if isinstance(message, UserMessage):
+        if isinstance(message, (UserMessage, CustomMessage)):
             text, images = text_and_images(
                 message.content,
                 supports_images=supports_images,

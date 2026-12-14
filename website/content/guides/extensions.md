@@ -183,7 +183,7 @@ def setup(tau):
     tau.context.cwd, tau.context.model, tau.context.provider_name
     tau.context.available_providers             # callable provider IDs
     tau.context.available_model_choices         # ModelChoice(provider_name, model)
-    tau.context.inference_provider             # current Hugging Face route, or None
+    tau.context.inference_provider             # fixed route or last automatic observation
     tau.context.inference_provider_mode        # "automatic" or "fixed"
     tau.context.session_id, tau.context.session_name
     tau.context.thinking_level, tau.context.system_prompt
@@ -215,12 +215,15 @@ session internals.
 
 `set_inference_provider(route)` lets provider-specific extensions select a
 Hugging Face inference-provider route for the active session. A provider name
-sets `context.inference_provider_mode` to `"fixed"`, so Tau honors the explicit
-selection and does not automatically fail over. Passing `None` selects
-`"automatic"` mode: the next successful response becomes a sticky route that
-Tau may replace after an exhausted retryable pre-output failure. Other providers
-reject the operation. The current resolved route is available as
-`context.inference_provider`.
+sets `context.inference_provider_mode` to `"fixed"`; Tau sends that explicit
+suffix and preserves it on resume. Passing `None` clears the fixed route and
+selects `"automatic"` mode, where every request sends the bare model ID. Other
+providers reject the operation.
+
+Read `context.inference_provider` together with the mode. In fixed mode it is
+the outbound route. In automatic mode it is only the last provider reported by
+Hugging Face, if any; Tau records that value for diagnostics but never reuses it
+as a suffix.
 
 `setup` must be a plain `def` (not `async def`). Event handlers may be sync
 or async and always receive `(event, context)`; the context is freshly created
@@ -420,6 +423,50 @@ Sections compose in extension load and registration order. Empty bodies and
 multi-line titles are ignored with a resource diagnostic. Registrations are
 source-owned, so failed setup, `/reload`, and generation retirement remove them
 along with the extension's other contributions.
+
+#### Final submissions and terminating tools
+
+A custom tool can submit the final answer and skip the automatic follow-up model
+response by returning `terminate=True`:
+
+```python
+return AgentToolResult(
+    content="Results submitted.",
+    details={"summary": "All checks passed", "actionItems": ["Ship it"]},
+    terminate=True,
+)
+```
+
+Validate and accept the submission before returning this flag. If submission
+fails, raise a tool error instead so the model can correct it. The caller can
+consume structured values from the result's `details` rather than parsing another
+assistant response. This avoids an unnecessary model call just to say "submitted."
+
+This follows Pi's **batch** rule: every final tool result in the assistant's batch
+must explicitly set `terminate=True`. All sibling tools still finish; mixed
+terminating/non-terminating batches continue normally. Only final results after
+tool-result hooks count, not progress updates. Queued steering or follow-up
+messages can still trigger another response. Normal result/message/turn/run events
+are emitted, with no synthetic cancellation. `terminate` is runtime-only metadata;
+it is not stored on the transcript's `ToolResultMessage`.
+
+There is no dedicated built-in `terminate` or `finish_turn` tool. Name your tool
+for its purpose, such as `submit_results`. See
+[`structured_output.py`](https://github.com/huggingface/tau/blob/main/examples/extensions/structured_output.py)
+for a complete example:
+
+```bash
+tau -e examples/extensions/structured_output.py
+```
+
+Ask Tau to "Summarize this repository and submit a structured output." The example
+returns `headline`, `summary`, and `actionItems` in `details` and renders them as
+ordinary tool-result text; it does not write an external file. Call it alone as
+the final action to avoid the mixed-batch continuation rule.
+
+For stricter host-controlled stopping, the portable harness also accepts a
+[`finish_turn` callback](/internals/agent-loop/#host-controlled-turn-finalization).
+That callback is a harness configuration API, not an extension registration API.
 
 ### Commands
 
@@ -746,7 +793,9 @@ tau.send_custom_message(
 - `send_custom_message(content, *, custom_type, details=None,
   deliver_as="follow_up", trigger_turn=True)` behaves like
   `send_user_message` (the `content` still enters the model's context), but the
-  transcript renders it through the matching renderer. `trigger_turn=False`
+  transcript renders it through the matching renderer. OpenAI Responses and
+  Codex receive the content as user input, without `custom_type` or `details`.
+  `trigger_turn=False`
   queues it **in-memory** for the next run instead of starting one when idle —
   the message is not shown or persisted until that run happens, and is lost if
   the session exits first. Use `append_entry` alongside if you need a durable
@@ -817,6 +866,7 @@ See [`examples/extensions/`](https://github.com/huggingface/tau/tree/main/exampl
 
 - **`ask_user_question.py`** — lets the agent ask one multiple-choice question through the host UI.
 - **`hello_tool.py`** — minimal custom tool.
+- **`structured_output.py`** — validated final submission with `terminate=True`.
 - **`permission_gate.py`** — blocks dangerous bash commands with the
   `tool_call` hook.
 - **`sidebar_status.py`** — adds and updates a host-framed sidebar section.

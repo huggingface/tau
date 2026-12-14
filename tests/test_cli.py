@@ -545,6 +545,61 @@ def test_cli_without_prompt_invokes_tui_runner(
     assert calls == [(None, tmp_path, None, False, None, None, None)]
 
 
+def test_tui_startup_does_not_wait_for_pypi_update_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    notices: list[object] = []
+
+    async def fake_run_openai_tui(*args: object, **kwargs: object) -> None:
+        del kwargs
+        notices.append(args[7])
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        cli,
+        "_startup_update_notice",
+        lambda: (_ for _ in ()).throw(AssertionError("no blocking update check")),
+    )
+    monkeypatch.setattr(
+        cli,
+        "cached_update_notice",
+        lambda version: (UpdateNotice(current_version=version, latest_version="9.9.9"), False),
+    )
+    monkeypatch.setattr(cli, "run_openai_tui", fake_run_openai_tui)
+
+    result = CliRunner().invoke(app, [])
+
+    assert result.exit_code == 0
+    assert [getattr(notice, "latest_version", None) for notice in notices] == ["9.9.9"]
+
+
+@pytest.mark.anyio
+async def test_run_openai_tui_defers_due_update_check_to_the_app(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    deferred_checks: list[object] = []
+    monkeypatch.setattr(cli, "_require_interactive_terminal", lambda: None)
+
+    async def fake_run_tui_app(**kwargs: object) -> None:
+        deferred_checks.append(kwargs["deferred_startup_update_notice"])
+
+    monkeypatch.setattr(cli, "run_tui_app", fake_run_tui_app)
+    monkeypatch.setattr(cli, "startup_release_notes_notice", lambda version: None)
+    monkeypatch.setattr(cli, "_current_version", lambda: "0.1.0")
+    monkeypatch.setattr(cli, "cached_update_notice", lambda version: (None, True))
+    monkeypatch.setattr(
+        cli,
+        "_startup_update_notice",
+        lambda: UpdateNotice(current_version="0.1.0", latest_version="0.2.0"),
+    )
+
+    await cli.run_openai_tui(model=None, cwd=tmp_path)
+
+    [check] = deferred_checks
+    assert callable(check)
+    assert check() == UpdateNotice(current_version="0.1.0", latest_version="0.2.0").message
+
+
 def test_cli_prints_resume_hint_after_tui_exit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -622,6 +677,7 @@ async def test_run_openai_tui_combines_release_notes_and_update_notice(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     calls: list[tuple[str | None, tuple[str, ...], str | None, str | None]] = []
+    monkeypatch.setattr(cli, "_require_interactive_terminal", lambda: None)
 
     async def fake_run_tui_app(**kwargs: object) -> None:
         calls.append(  # type: ignore[arg-type]
@@ -1306,6 +1362,100 @@ async def test_print_resume_does_not_apply_hf_route_to_explicit_non_hf_provider(
     assert lifecycle == ["provider_created", "session_run", "provider_closed"]
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("frontend", ["print", "rpc"])
+@pytest.mark.parametrize(
+    ("mode", "expected_outbound_route"),
+    [("automatic", None), ("fixed", "deepinfra")],
+)
+async def test_headless_huggingface_resume_uses_only_fixed_route(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    frontend: str,
+    mode: str,
+    expected_outbound_route: str | None,
+) -> None:
+    model = "moonshotai/Kimi-K3"
+    settings = ProviderSettings(
+        default_provider="huggingface",
+        providers=(
+            OpenAICompatibleProviderConfig(
+                name="huggingface",
+                models=(model,),
+                default_model=model,
+            ),
+        ),
+    )
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    record = manager.create_session(
+        cwd=tmp_path,
+        model=model,
+        provider_name="huggingface",
+        inference_provider="deepinfra",
+        inference_provider_mode=mode,  # type: ignore[arg-type]
+        session_id="hf-session",
+    )
+    create_calls: list[str | None] = []
+
+    class ClosableProvider(FakeProvider):
+        async def aclose(self) -> None:
+            return None
+
+    def create_provider(*args: object, **kwargs: object) -> ClosableProvider:
+        del args
+        create_calls.append(kwargs.get("inference_provider"))  # type: ignore[arg-type]
+        return ClosableProvider([])
+
+    monkeypatch.setattr(cli, "load_provider_settings", lambda: settings)
+    monkeypatch.setattr(cli, "create_model_provider", create_provider)
+
+    if frontend == "print":
+
+        async def inspect_print_mode(**kwargs: object) -> bool:
+            assert kwargs["inference_provider"] == "deepinfra"
+            assert kwargs["inference_provider_mode"] == mode
+            return True
+
+        monkeypatch.setattr(cli, "run_print_mode", inspect_print_mode)
+        ok = await cli.run_openai_print_mode(
+            "continue",
+            None,
+            tmp_path,
+            session_manager=manager,
+            resume_session_id=record.id,
+        )
+        assert ok is True
+    else:
+
+        class ExtensionRuntime:
+            def set_ui_bridge(self, bridge: object) -> None:
+                del bridge
+
+        class LoadedSession:
+            extension_runtime = ExtensionRuntime()
+
+        class FakeCodingSession:
+            @classmethod
+            async def load(cls, config: object) -> LoadedSession:
+                assert config.inference_provider == "deepinfra"  # type: ignore[attr-defined]
+                assert config.inference_provider_mode == mode  # type: ignore[attr-defined]
+                return LoadedSession()
+
+        class FakeServer:
+            def __init__(self, session: object) -> None:
+                assert isinstance(session, LoadedSession)
+
+            async def run(self) -> None:
+                return None
+
+        monkeypatch.setattr(cli, "SessionManager", lambda: manager)
+        monkeypatch.setattr(cli, "CodingSession", FakeCodingSession)
+        monkeypatch.setattr(cli, "RpcServer", FakeServer)
+        await cli.run_openai_rpc_mode(None, tmp_path, resume_session_id=record.id)
+
+    assert create_calls == [expected_outbound_route]
+
+
 def test_create_print_session_uses_requested_id_and_rejects_collision(tmp_path: Path) -> None:
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
 
@@ -1630,6 +1780,7 @@ def test_tui_surfaces_bad_model_as_clean_error(
     monkeypatch.setattr(cli, "load_provider_settings", lambda *args, **kwargs: settings)
     monkeypatch.setattr(tui_app, "load_provider_settings", lambda *args, **kwargs: settings)
 
+    monkeypatch.setattr(cli, "_require_interactive_terminal", lambda: None)
     result = CliRunner().invoke(app, ["--model", "llama", "--provider", "local"])
 
     # A clean BadParameter exits 2 (Typer's convention) and includes the

@@ -176,7 +176,7 @@ class RecordingSession:
     def set_inference_provider(self, route: str | None) -> str:
         self.inference_provider = route
         self.inference_provider_mode = "fixed" if route is not None else "automatic"
-        return route or "automatic (will pin after the next successful response)"
+        return route or "automatic"
 
 
 # -- discovery and loading ----------------------------------------------------
@@ -3022,9 +3022,7 @@ def test_extension_can_read_and_change_inference_provider(tmp_path: Path) -> Non
     assert api.set_inference_provider("deepinfra") == "deepinfra"
     assert api.context.inference_provider == "deepinfra"
     assert api.context.inference_provider_mode == "fixed"
-    assert api.set_inference_provider(None) == (
-        "automatic (will pin after the next successful response)"
-    )
+    assert api.set_inference_provider(None) == "automatic"
     assert api.context.inference_provider_mode == "automatic"
 
 

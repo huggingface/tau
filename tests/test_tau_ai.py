@@ -1,6 +1,6 @@
 import ssl
 from collections.abc import AsyncIterator, Mapping
-from json import loads
+from json import dumps, loads
 
 import httpx
 import pytest
@@ -345,6 +345,59 @@ async def test_openai_compatible_provider_observer_failure_keeps_completed_respo
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        ({"error": {"message": "Disconnected"}}, "Disconnected"),
+        ({"error": "Connection lost"}, "Connection lost"),
+        (
+            {"error": {"message": "Failed"}, "choices": [{"finish_reason": "error"}]},
+            "Failed",
+        ),
+        ({"choices": [{"finish_reason": "error", "delta": {}}]}, "Provider stream error"),
+        ({"choices": [{"error": {"message": "Unavailable"}}]}, "Unavailable"),
+    ],
+)
+async def test_chat_stream_error_discards_pending_tools(
+    failure: dict[str, object], expected: str
+) -> None:
+    call = {"index": 0, "id": "call-1", "function": {"name": "read", "arguments": "{}"}}
+    delta = {"content": "Partial", "tool_calls": [call]}
+    first = {"choices": [{"delta": delta}], "error": None}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, text=f"data: {dumps(first)}\n\ndata: {dumps(failure)}\n\ndata: [DONE]\n\n"
+        )
+
+    messages = [UserMessage(content="go")]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            OpenAICompatibleConfig(api_key="test", base_url="https://example.test/v1"),
+            client=client,
+        )
+        events = await _collect(
+            run_agent_loop(
+                provider=provider,
+                model="test",
+                system="",
+                messages=messages,
+                tools=[_provider_tool("read", "Read", {})],
+                max_turns=1,
+            )
+        )
+
+    assert not any(event.type == "tool_execution_start" for event in events)
+    assert len(messages) == 2
+    reply = messages[-1]
+    assert isinstance(reply, AssistantMessage)
+    assert reply.stop_reason == "error"
+    assert reply.error_message == expected
+    assert reply.text == "Partial"
+    assert not reply.tool_calls
+
+
+@pytest.mark.anyio
 async def test_openai_compatible_provider_does_not_retry_after_partial_output() -> None:
     requests: list[httpx.Request] = []
 
@@ -614,6 +667,159 @@ async def test_openai_compatible_provider_includes_openrouter_provider_routing()
         )
 
     assert loads(requests[0].content)["provider"] == {"ignore": ["Nebius"]}
+
+
+@pytest.mark.anyio
+async def test_openrouter_provider_records_selected_backend_from_metadata_only_chunk() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            text=(
+                'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+                "data: "
+                + dumps(
+                    {
+                        "choices": [],
+                        "openrouter_metadata": {
+                            "attempts": [{"provider": "failed-provider", "selected": True}],
+                            "endpoints": {
+                                "available": [
+                                    {"provider": "candidate-provider", "selected": False},
+                                    {"provider": "  Fireworks  ", "selected": True},
+                                ]
+                            },
+                        },
+                    }
+                )
+                + "\n\ndata: [DONE]\n\n"
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            OpenAICompatibleConfig(
+                api_key="test-key",
+                base_url="https://openrouter.ai/api/v1",
+                provider_name="openrouter",
+                headers={
+                    "X-OpenRouter-Metadata": "enabled",
+                    "x-openrouter-metadata": "disabled",
+                },
+            ),
+            client=client,
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="openai/gpt-4.1",
+                system="You are Tau.",
+                messages=[UserMessage(content="Say ok")],
+                tools=[],
+            )
+        )
+
+    assert requests[0].headers.get_list("x-openrouter-metadata") == ["enabled"]
+    assert isinstance(events[-1], AssistantDoneEvent)
+    assert events[-1].message.provider == "openrouter"
+    assert events[-1].message.response_provider == "Fireworks"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        None,
+        {"endpoints": {"available": [{"provider": "candidate", "selected": False}]}},
+        {"endpoints": {"available": [{"provider": "  ", "selected": True}]}},
+        {
+            "endpoints": {
+                "available": [
+                    {"provider": "Fireworks", "selected": True},
+                    {"provider": "Together", "selected": True},
+                ]
+            }
+        },
+    ],
+    ids=["missing", "candidate-only", "blank", "ambiguous"],
+)
+async def test_openrouter_provider_omits_unclear_backend(metadata: object) -> None:
+    chunk = {
+        "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+        "openrouter_metadata": metadata,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            text=f"data: {dumps(chunk)}\n\ndata: [DONE]\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            OpenAICompatibleConfig(
+                api_key="test-key",
+                base_url="https://openrouter.ai/api/v1",
+                provider_name="openrouter",
+            ),
+            client=client,
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="openai/gpt-4.1",
+                system="You are Tau.",
+                messages=[UserMessage(content="Say ok")],
+                tools=[],
+            )
+        )
+
+    assert isinstance(events[-1], AssistantDoneEvent)
+    assert events[-1].message.response_provider is None
+
+
+@pytest.mark.anyio
+async def test_non_openrouter_provider_ignores_openrouter_metadata() -> None:
+    requests: list[httpx.Request] = []
+    chunk = {
+        "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+        "openrouter_metadata": {
+            "endpoints": {"available": [{"provider": "Fireworks", "selected": True}]}
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            text=f"data: {dumps(chunk)}\n\ndata: [DONE]\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            OpenAICompatibleConfig(
+                api_key="test-key",
+                base_url="https://example.test/v1",
+                provider_name="custom",
+            ),
+            client=client,
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="test-model",
+                system="You are Tau.",
+                messages=[UserMessage(content="Say ok")],
+                tools=[],
+            )
+        )
+
+    assert "x-openrouter-metadata" not in requests[0].headers
+    assert isinstance(events[-1], AssistantDoneEvent)
+    assert events[-1].message.response_provider is None
 
 
 @pytest.mark.anyio
@@ -1206,6 +1412,7 @@ async def test_openai_compatible_provider_streams_tool_calls() -> None:
 @pytest.mark.anyio
 async def test_openai_compatible_provider_reports_resolved_response_provider() -> None:
     attempts = 0
+    observed_headers: list[Mapping[str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal attempts
@@ -1240,6 +1447,7 @@ async def test_openai_compatible_provider_reports_resolved_response_provider() -
             ),
             client=client,
         )
+        provider.set_response_headers_observer(observed_headers.append)
         events = await _collect(
             provider.stream_response(
                 model="test-model",
@@ -1250,6 +1458,8 @@ async def test_openai_compatible_provider_reports_resolved_response_provider() -
         )
 
     assert attempts == 2
+    assert len(observed_headers) == 1
+    assert observed_headers[0]["x-inference-provider"] == "provider-after-failover"
     assert isinstance(events[0], AssistantStartEvent)
     assert events[0].partial.response_provider == "provider-after-failover"
     assert isinstance(events[-1], AssistantDoneEvent)

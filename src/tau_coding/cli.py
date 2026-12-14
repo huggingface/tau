@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import partial
 from os import environ
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import anyio
 import typer
+from typer.core import TyperGroup
 
 from tau_agent.provider import ModelProvider
 from tau_agent.session import JsonlSessionStorage, SessionEntry, SessionStorage
@@ -48,7 +49,11 @@ from tau_coding.provider_config import (
     save_provider_settings,
     upsert_openai_compatible_provider,
 )
-from tau_coding.provider_runtime import ClosableModelProvider, create_model_provider
+from tau_coding.provider_runtime import (
+    ClosableModelProvider,
+    create_model_provider,
+    outbound_huggingface_inference_provider,
+)
 from tau_coding.rendering import PrintOutputMode, create_event_renderer
 from tau_coding.resources import TauResourcePaths
 from tau_coding.rpc import RpcServer
@@ -71,6 +76,7 @@ from tau_coding.thinking import THINKING_LEVELS, ThinkingLevel, normalize_thinki
 from tau_coding.tui import run_tui_app
 from tau_coding.update_check import (
     UpdateNotice,
+    cached_update_notice,
     startup_release_notes_notice,
     startup_update_notice,
 )
@@ -101,8 +107,26 @@ def _force_utf8_streams() -> None:
 
 _force_utf8_streams()
 
+
+class _TauGroup(TyperGroup):
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
+        # Commands share the positional-prompt argument. Recognize the narrow
+        # command-discovery form before Click stops parsing at the first word.
+        # Do not extract help tokens from literal prompts or after an explicit --.
+        if (
+            len(args) == 2
+            and args[0]
+            and not args[0].startswith("-")
+            and not any(char.isspace() for char in args[0])
+            and args[1] == "--help"
+        ):
+            args = ["--help"]
+        return super().parse_args(ctx, args)
+
+
 app = typer.Typer(
     name="tau",
+    cls=_TauGroup,
     help="Tau coding-agent harness.",
     epilog="""Commands:
 
@@ -551,7 +575,8 @@ def main(
         raise typer.Exit()
 
     if not print_requested:
-        notice = _startup_update_notice()
+        # A due PyPI check runs in the background once the TUI is up.
+        notice = _cached_startup_update_notice()
         try:
             tui_args = (
                 model,
@@ -629,6 +654,22 @@ def main(
         raise typer.Exit(1)
 
 
+def _require_interactive_terminal() -> None:
+    """Reject headless TUI startup before Textual can poll an EOF descriptor."""
+    try:
+        interactive = all(
+            stream is not None and stream.isatty() for stream in (sys.stdin, sys.stdout)
+        )
+    except (AttributeError, OSError, ValueError):
+        interactive = False
+    if not interactive:
+        raise RuntimeError(
+            "Interactive mode requires a terminal on stdin and stdout. "
+            "Use --print or --mode text|json|transcript for headless execution, "
+            "or --mode rpc for JSONL RPC."
+        )
+
+
 async def run_openai_tui(
     model: str | None,
     cwd: Path,
@@ -648,8 +689,10 @@ async def run_openai_tui(
     thinking_level_override: ThinkingLevel | None = None,
 ) -> str | None:
     """Run the Textual TUI and return its resumable session id, if any."""
+    _require_interactive_terminal()
     release_notes_notice = startup_release_notes_notice(_current_version())
     startup_notices = (release_notes_notice.message,) if release_notes_notice is not None else ()
+    deferred_update_notice = _deferred_startup_update_notice() if update_notice is None else None
     return await run_tui_app(
         model=model,
         cwd=cwd,
@@ -659,6 +702,7 @@ async def run_openai_tui(
         auto_compact_token_threshold=auto_compact_token_threshold,
         initial_prompt=initial_prompt,
         startup_update_notice=update_notice.message if update_notice is not None else None,
+        deferred_startup_update_notice=deferred_update_notice,
         startup_notices=startup_notices,
         extension_paths=extension_paths,
         extensions_enabled=extensions_enabled,
@@ -672,6 +716,25 @@ async def run_openai_tui(
 
 def _startup_update_notice() -> UpdateNotice | None:
     return startup_update_notice(_current_version())
+
+
+def _cached_startup_update_notice() -> UpdateNotice | None:
+    """Return a cached update notice without contacting PyPI."""
+    notice, _check_due = cached_update_notice(_current_version())
+    return notice
+
+
+def _deferred_startup_update_notice() -> Callable[[], str | None] | None:
+    """Return a blocking PyPI check for the TUI to run when the cache is stale."""
+    _notice, check_due = cached_update_notice(_current_version())
+    if not check_due:
+        return None
+
+    def check() -> str | None:
+        notice = _startup_update_notice()
+        return notice.message if notice is not None else None
+
+    return check
 
 
 def update_models_command() -> None:
@@ -992,12 +1055,20 @@ async def run_openai_rpc_mode(
     )
     provider = create_model_provider(
         selection.provider,
-        model=selection.model,
-        inference_provider=inference_provider,
-        thinking_level=resolve_startup_thinking_level(
-            selection.provider,
-            selection.model,
-            cli_override=thinking_level_override,
+        # The staged loader resolves saved live Codex defaults before activation.
+        model=selection.model if selection.model in selection.provider.models else None,
+        inference_provider=outbound_huggingface_inference_provider(
+            inference_provider,
+            inference_provider_mode,
+        ),
+        thinking_level=(
+            resolve_startup_thinking_level(
+                selection.provider,
+                selection.model,
+                cli_override=thinking_level_override,
+            )
+            if selection.model in selection.provider.models
+            else None
         ),
     )
     session = await CodingSession.load(
@@ -1134,12 +1205,24 @@ async def run_openai_print_mode(
         )
         initial_provider = create_model_provider(
             static_selection.provider,
-            model=static_selection.model,
-            inference_provider=runtime_inference,
-            thinking_level=resolve_startup_thinking_level(
-                static_selection.provider,
-                static_selection.model,
-                cli_override=thinking_level_override,
+            # Saved live Codex references require staged account discovery.
+            model=(
+                static_selection.model
+                if static_selection.model in static_selection.provider.models
+                else None
+            ),
+            inference_provider=outbound_huggingface_inference_provider(
+                runtime_inference,
+                runtime_inference_mode,
+            ),
+            thinking_level=(
+                resolve_startup_thinking_level(
+                    static_selection.provider,
+                    static_selection.model,
+                    cli_override=thinking_level_override,
+                )
+                if static_selection.model in static_selection.provider.models
+                else None
             ),
         )
         selected_provider = static_selection.provider.name
@@ -1329,6 +1412,7 @@ async def run_print_mode(
     renderer = create_event_renderer(
         output,
         custom_message_renderer=session.extension_runtime.render_custom_message,
+        cwd=session.cwd,
     )
     try:
         terminal_command = parse_terminal_command(prompt)

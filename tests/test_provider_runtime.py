@@ -14,7 +14,11 @@ from tau_coding.provider_config import (
     provider_config_from_catalog_entry,
     resolve_startup_thinking_level,
 )
-from tau_coding.provider_runtime import OpenAICodexCredentialResolver, create_model_provider
+from tau_coding.provider_runtime import (
+    OpenAICodexCredentialResolver,
+    create_model_provider,
+    outbound_huggingface_inference_provider,
+)
 
 
 def test_create_model_provider_returns_openai_codex_provider(tmp_path) -> None:
@@ -64,6 +68,11 @@ def test_direct_openai_runtime_enables_responses_cache_affinity(tmp_path) -> Non
     assert provider._config.compat["supportsPromptCacheKey"] is True
     assert provider._config.compat["sendSessionAffinityHeaders"] is True
     assert provider._config.compat["sessionAffinityFormat"] == "openai"
+
+
+def test_automatic_huggingface_observation_is_not_an_outbound_route() -> None:
+    assert outbound_huggingface_inference_provider("openrouter", "automatic") is None
+    assert outbound_huggingface_inference_provider("deepinfra", "fixed") == "deepinfra"
 
 
 def test_huggingface_runtime_pins_backing_provider_with_model_alias(tmp_path) -> None:
