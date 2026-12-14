@@ -67,6 +67,8 @@ To remove the extension altogether (no tools, no RPC commands), turn it off in
 `/extensions` or list it in `settings.json` as
 `{"extensions": {"disabled": ["subagents"]}}`; `--disable-extension subagents`
 does the same for one run. See [Turning extensions off](/guides/extensions/#turning-extensions-off).
+A client that relies on subagents, whatever the user chose, can start Tau with
+`TAU_ENABLED_EXTENSIONS=subagents TAU_SUBAGENTS=1`.
 
 ## Where transcripts go
 

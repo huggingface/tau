@@ -4,10 +4,14 @@ The durable list lives in Tau home's ``settings.json``::
 
     { "extensions": { "disabled": ["llama.cpp", "my-extension"] } }
 
-``--disable-extension NAME`` adds names for one run through
-``TAU_DISABLED_EXTENSIONS`` (comma-separated), so every run mode and any
-child process sees the same list. Names match built-in, user and project
-extensions; an extension passed explicitly with ``-e`` always loads.
+For one run, ``--enable-extension NAME`` takes names off that list and
+``--disable-extension NAME`` adds names to it, through
+``TAU_ENABLED_EXTENSIONS`` and ``TAU_DISABLED_EXTENSIONS`` (comma-separated),
+so every run mode and any child process sees the same lists. A launcher such
+as tlon uses the first to keep an extension on whatever the user's file says.
+When both flags name an extension, it stays off. Names match built-in, user
+and project extensions; an extension passed explicitly with ``-e`` always
+loads.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from pathlib import Path
 from tau_coding.paths import TauPaths
 
 DISABLED_ENV = "TAU_DISABLED_EXTENSIONS"
+ENABLED_ENV = "TAU_ENABLED_EXTENSIONS"
 _SECTION = "extensions"
 _KEY = "disabled"
 
@@ -43,7 +48,17 @@ def load_disabled_extensions(paths: TauPaths) -> frozenset[str]:
 
 def disabled_from_environment(environment: Mapping[str, str]) -> frozenset[str]:
     """Return the names a ``--disable-extension`` flag turned off for this run."""
-    raw = environment.get(DISABLED_ENV, "")
+    return names_from_environment(environment, DISABLED_ENV)
+
+
+def enabled_from_environment(environment: Mapping[str, str]) -> frozenset[str]:
+    """Return the names an ``--enable-extension`` flag keeps on for this run."""
+    return names_from_environment(environment, ENABLED_ENV) - disabled_from_environment(environment)
+
+
+def names_from_environment(environment: Mapping[str, str], key: str) -> frozenset[str]:
+    """Split one comma-separated extension list from the environment."""
+    raw = environment.get(key, "")
     return frozenset(name.strip() for name in raw.split(",") if name.strip())
 
 
@@ -57,8 +72,9 @@ def disabled_extensions(
     list counts as empty and comes back as a warning. Saving stays strict.
     """
     flagged = disabled_from_environment(environment)
+    kept_on = enabled_from_environment(environment)
     try:
-        return load_disabled_extensions(paths) | flagged, None
+        return (load_disabled_extensions(paths) - kept_on) | flagged, None
     except ExtensionSettingsError as exc:
         return flagged, f"{exc}; no extension is turned off by settings.json"
 

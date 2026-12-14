@@ -100,7 +100,7 @@ from tau_coding.extensions.api import (
     SlotWidgetFactory,
 )
 from tau_coding.extensions.loader import ExtensionStatus
-from tau_coding.extensions.settings import disabled_from_environment
+from tau_coding.extensions.settings import disabled_from_environment, enabled_from_environment
 from tau_coding.oauth import login_openai_codex
 from tau_coding.oauth_registry import get_oauth_provider, oauth_provider_ids
 from tau_coding.oauth_types import (
@@ -2328,10 +2328,12 @@ class ExtensionsPickerScreen(ModalScreen[dict[str, bool] | None]):
         statuses: Sequence[ExtensionStatus],
         *,
         flag_disabled: frozenset[str] = frozenset(),
+        flag_enabled: frozenset[str] = frozenset(),
     ) -> None:
         super().__init__()
         self.statuses = tuple(statuses)
         self.flag_disabled = flag_disabled
+        self.flag_enabled = flag_enabled
         # Desired on/off per name, starting from what is loaded now: a failed
         # extension is still turned on, so it starts on. A name only an `-e`
         # path provides always loads, so it has no toggle. Rows sharing a name
@@ -2409,9 +2411,15 @@ class ExtensionsPickerScreen(ModalScreen[dict[str, bool] | None]):
             return "always on (-e)" if status.state == "on" else status.state
         wanted = self._wanted[status.name]
         if wanted != self._initial[status.name]:
+            if not wanted and status.name in self.flag_enabled:
+                return "off from next run"
+            if wanted and status.name in self.flag_disabled:
+                return "on from next run"
             return "on after reload" if wanted else "off after reload"
         if status.state == "off" and status.name in self.flag_disabled:
             return "off for this run"
+        if status.state != "off" and status.name in self.flag_enabled:
+            return "on for this run"
         return status.state
 
     def _row(self, status: ExtensionStatus) -> ListItem:
@@ -7024,7 +7032,11 @@ class TauTuiApp(App[None]):
         """Open the extension list, built-ins included, to turn them on or off."""
         statuses = tuple(getattr(self.session, "extension_statuses", ()))
         self.push_screen(
-            ExtensionsPickerScreen(statuses, flag_disabled=disabled_from_environment(os.environ)),
+            ExtensionsPickerScreen(
+                statuses,
+                flag_disabled=disabled_from_environment(os.environ),
+                flag_enabled=enabled_from_environment(os.environ),
+            ),
             callback=self._handle_extensions_picker_result,
         )
 
@@ -7054,6 +7066,13 @@ class TauTuiApp(App[None]):
             lines.append(
                 f"{', '.join(still_off)} stays off until the next run (--disable-extension)."
             )
+        still_on = sorted(
+            name
+            for name, enabled in changes.items()
+            if not enabled and name in enabled_from_environment(os.environ)
+        )
+        if still_on:
+            lines.append(f"{', '.join(still_on)} stays on until the next run (--enable-extension).")
         lines.append(format_reload_summary(summary))
         self.state.add_item("status", "\n".join(lines))
         self._refresh()

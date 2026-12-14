@@ -88,7 +88,9 @@ relative paths or unknown fields. See [Project trust](/guides/project-trust/).
 `/extensions` in the TUI edits this list and reloads. Names match built-in,
 user and trusted project extensions; one passed with `-e` always loads.
 `--disable-extension NAME` (or `TAU_DISABLED_EXTENSIONS=a,b`) adds names for one
-run without changing the file.
+run without changing the file, and `--enable-extension NAME` (or
+`TAU_ENABLED_EXTENSIONS=a,b`) takes names off it for one run. When both name an
+extension, it stays off.
 
 Startup update checks cache their latest PyPI result in
 `~/.tau/cache/update-check.json` and refresh at most once per day. A failed

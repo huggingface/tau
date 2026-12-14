@@ -14,6 +14,7 @@ from tau_coding.extensions import ExtensionAPI, ExtensionRuntime
 from tau_coding.extensions.loader import ExtensionStatus
 from tau_coding.extensions.settings import (
     DISABLED_ENV,
+    ENABLED_ENV,
     ExtensionSettingsError,
     disabled_extensions,
     disabled_from_environment,
@@ -44,6 +45,7 @@ def anyio_backend() -> str:
 @pytest.fixture(autouse=True)
 def _no_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(DISABLED_ENV, raising=False)
+    monkeypatch.delenv(ENABLED_ENV, raising=False)
 
 
 def _paths(tmp_path: Path) -> TauResourcePaths:
@@ -324,6 +326,35 @@ async def test_a_failed_reload_restores_the_setting(
     await session.aclose()
 
 
+def test_the_enable_flag_overrides_the_file_but_not_the_disable_flag(tmp_path: Path) -> None:
+    paths = _tau_paths(tmp_path)
+    save_disabled_extensions(paths, ["subagents", "llama.cpp"])
+
+    assert disabled_extensions(paths, {ENABLED_ENV: "subagents"}) == ({"llama.cpp"}, None)
+    assert disabled_extensions(paths, {ENABLED_ENV: "subagents,x", DISABLED_ENV: "x"}) == (
+        {"llama.cpp", "x"},
+        None,
+    )
+
+
+async def test_the_enable_flag_loads_an_extension_the_file_turns_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_user_extension(tmp_path)
+    settings = tmp_path / "home-tau" / "settings.json"
+    settings.write_text(json.dumps({"extensions": {"disabled": ["greeter"]}}))
+    monkeypatch.setenv(ENABLED_ENV, "greeter")
+
+    session = await CodingSession.load(_config(tmp_path))
+    assert "user extension ran" in session.extension_runtime.prompt_guidelines
+
+    # Turning it off is saved for later runs, and this run keeps the flag.
+    await session.set_extensions_enabled({"greeter": False})
+    assert "user extension ran" in session.extension_runtime.prompt_guidelines
+    assert json.loads(settings.read_text()) == {"extensions": {"disabled": ["greeter"]}}
+    await session.aclose()
+
+
 async def test_the_flag_keeps_an_extension_off_for_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -456,3 +487,36 @@ async def test_turning_off_the_subagents_built_in_removes_its_tools(tmp_path: Pa
     statuses = {status.name: status.state for status in session.extension_statuses}
     assert statuses["subagents"] == "off"
     await session.aclose()
+
+
+async def test_the_picker_says_when_a_flag_decides_this_run() -> None:
+    from textual.app import App
+    from textual.widgets import Label, ListItem
+
+    statuses = (
+        ExtensionStatus("subagents", "built-in", None, "on"),
+        ExtensionStatus("notes", "user", Path("/u/.tau/extensions/notes.py"), "off"),
+    )
+
+    class Host(App[None]):
+        def on_mount(self) -> None:
+            self.push_screen(
+                ExtensionsPickerScreen(
+                    statuses,
+                    flag_enabled=frozenset({"subagents"}),
+                    flag_disabled=frozenset({"notes"}),
+                )
+            )
+
+    async with Host().run_test() as pilot:
+        await pilot.pause()
+
+        def states() -> list[str]:
+            return [
+                item.query(Label)[2].render().plain for item in pilot.app.screen.query(ListItem)
+            ]
+
+        assert states() == ["on for this run", "off for this run"]
+        await pilot.press("enter", "down", "enter")
+        await pilot.pause()
+        assert states() == ["off from next run", "on from next run"]
