@@ -253,8 +253,6 @@ class SubagentsExtension:
         api.register_tool(self._agent_tool())
         api.register_tool(self._result_tool())
         api.register_tool(self._steer_tool())
-        for guideline in AGENT_GUIDELINES:
-            api.add_prompt_guideline(guideline)
         api.on("session_start", self._on_session_start)
         api.on("session_shutdown", self._on_session_shutdown)
         api.register_message_renderer(NOTIFICATION_TYPE, render_notification)
@@ -368,7 +366,9 @@ class SubagentsExtension:
             },
             execute_fn=self._execute_agent,
             prompt_snippet="Delegate a task to a subagent (foreground or background).",
-            prompt_guidelines=(),
+            # On the tool, not the extension, so the guidance leaves the system
+            # prompt whenever the tool is hidden (turned off, or deepest level).
+            prompt_guidelines=AGENT_GUIDELINES,
         )
 
     def _result_tool(self) -> AgentTool:
