@@ -27,6 +27,8 @@ from tau_coding.commands import format_reload_summary
 from tau_coding.credentials import FileCredentialStore
 from tau_coding.extension_installer import ExtensionInstallError, install_extension
 from tau_coding.extensions import StderrUiBridge
+from tau_coding.extensions.settings import DISABLED_ENV as DISABLED_EXTENSIONS_ENV
+from tau_coding.extensions.settings import disabled_from_environment
 from tau_coding.models_dev_store import (
     ModelsDevRefreshError,
     ModelsDevRefreshResult,
@@ -382,6 +384,17 @@ def main(
             help="Disable extension directory discovery (explicit -e paths still load).",
         ),
     ] = False,
+    disable_extension: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--disable-extension",
+            metavar="NAME",
+            help=(
+                "Leave an extension off for this run, built-ins included "
+                "(repeatable; explicit -e paths still load)."
+            ),
+        ),
+    ] = None,
     project_extensions: Annotated[
         bool,
         typer.Option(
@@ -539,6 +552,13 @@ def main(
         raise typer.Exit()
 
     extension_paths = tuple(extension or ())
+    if disable_extension:
+        # An environment variable rather than a parameter, so every run mode
+        # and the sessions it starts see the same list.
+        names = disabled_from_environment(environ) | {
+            name.strip() for name in disable_extension if name.strip()
+        }
+        environ[DISABLED_EXTENSIONS_ENV] = ",".join(sorted(names))
     custom_system_prompt = (
         _resolve_prompt_input(system_prompt, option="--system-prompt")
         if system_prompt is not None

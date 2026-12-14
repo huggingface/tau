@@ -58,6 +58,8 @@ tau [OPTIONS] [PROMPT]
 - `-e, --extension PATH`: load an explicit extension.
 - `--no-extensions`: disable discovered extension directories; trusted built-ins
   remain available.
+- `--disable-extension NAME`: leave one extension off for this run, built-ins
+  included (repeatable; explicit `-e` paths still load).
 - `--project-extensions`: opt in to trusted project extensions after approval.
 - `-a, --approve` / `-na, --no-approve`: run-only project-trust decisions.
 

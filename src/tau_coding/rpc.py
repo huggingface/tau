@@ -19,12 +19,14 @@ from tau_agent.session.entries import SessionEntry
 from tau_agent.types import JSONValue
 from tau_coding.commands import CommandRegistry
 from tau_coding.events import CodingSessionEvent
+from tau_coding.extensions.loader import ExtensionStatus
 from tau_coding.provider_config import (
     AnthropicProviderConfig,
     OpenAICompatibleProviderConfig,
     ProviderConfig,
     provider_thinking_levels,
 )
+from tau_coding.reload import CodingReloadSummary
 from tau_coding.session import (
     CodingSession,
     ManualCompactionResult,
@@ -94,6 +96,9 @@ class RpcSession(Protocol):
     def command_registry(self) -> CommandRegistry: ...
 
     @property
+    def extension_statuses(self) -> tuple[ExtensionStatus, ...]: ...
+
+    @property
     def state(self) -> object: ...
 
     def prompt(
@@ -134,6 +139,8 @@ class RpcSession(Protocol):
     ) -> TerminalCommandResult: ...
 
     async def set_session_name(self, name: str) -> str: ...
+
+    async def set_extensions_enabled(self, changes: Mapping[str, bool]) -> CodingReloadSummary: ...
 
     async def emit_pending_session_start(self) -> None: ...
 
@@ -465,6 +472,21 @@ class RpcServer:
                     {"text": selected_text, "cancelled": False},
                 )
                 return
+            if command_type == "get_extensions":
+                await self._response(
+                    request_id, command_type, {"extensions": _extensions_wire(self._session)}
+                )
+                return
+            if command_type == "set_extension_enabled":
+                name = _required_string(command, "name")
+                enabled = _required_bool(command, "enabled")
+                if self._active_prompt_tasks:
+                    raise ValueError("Cannot change extensions while the agent is streaming")
+                await self._session.set_extensions_enabled({name: enabled})
+                await self._response(
+                    request_id, command_type, {"extensions": _extensions_wire(self._session)}
+                )
+                return
             if command_type == "get_commands":
                 commands = self._session.command_registry.list_commands()
                 await self._response(
@@ -630,6 +652,18 @@ def _model_wire(session: RpcSession, *, choice: ModelChoice | None = None) -> di
             "cacheWrite": cost.get("cacheWrite", 0.0),
         },
     }
+
+
+def _extensions_wire(session: RpcSession) -> list[dict[str, object]]:
+    return [
+        {
+            "name": status.name,
+            "source": status.source,
+            "path": str(status.path) if status.path is not None else None,
+            "state": status.state,
+        }
+        for status in session.extension_statuses
+    ]
 
 
 def _session_file(session: RpcSession) -> str | None:

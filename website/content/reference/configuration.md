@@ -51,7 +51,7 @@ launching `tau`.
 ├── codex-models-store.json # account-scoped Codex model snapshot
 ├── credentials.json    # saved API keys / OAuth tokens (0600, atomic writes)
 ├── state/extensions/    # built-in integration state, including llama.cpp
-├── settings.json       # general settings (trust default, shell prefix)
+├── settings.json       # general settings (trust default, shell prefix, disabled extensions)
 ├── trust.json          # versioned project-input trust decisions
 ├── tui.json            # TUI theme, keybindings, and layout
 ├── sessions/           # saved sessions, per project
@@ -72,6 +72,17 @@ Tau also reads user-level `.agents` resources: `~/.agents/skills/`,
 policy. The default is `ask`. Interactive `ask` opens the trust modal; headless
 `ask` safely declines. `trust.json` is managed atomically by Tau; do not add
 relative paths or unknown fields. See [Project trust](/guides/project-trust/).
+
+`settings.json` may also list extensions to leave off, built-ins included:
+
+```json
+{ "extensions": { "disabled": ["llama.cpp", "my-extension"] } }
+```
+
+`/extensions` in the TUI edits this list and reloads. Names match built-in,
+user and trusted project extensions; one passed with `-e` always loads.
+`--disable-extension NAME` (or `TAU_DISABLED_EXTENSIONS=a,b`) adds names for one
+run without changing the file.
 
 Startup update checks cache their latest PyPI result in
 `~/.tau/cache/update-check.json` and refresh at most once per day. A failed

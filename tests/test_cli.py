@@ -2289,3 +2289,29 @@ def test_help_lists_thinking_option() -> None:
     output = re.sub(r"\s+", "", _strip_ansi(result.output))
     assert result.exit_code == 0
     assert "--thinking" in output
+
+
+def test_disable_extension_flags_reach_every_session_through_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from os import environ
+
+    from tau_coding.extensions.settings import DISABLED_ENV
+
+    monkeypatch.setenv(DISABLED_ENV, "from-parent")
+    seen: list[str | None] = []
+
+    async def fake_run_openai_print_mode(*args: object) -> bool:
+        seen.append(environ.get(DISABLED_ENV))
+        return True
+
+    monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
+    monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
+
+    result = CliRunner().invoke(
+        app,
+        ["--print", "--disable-extension", "subagents", "--disable-extension", "llama.cpp", "hi"],
+    )
+
+    assert result.exit_code == 0
+    assert seen == ["from-parent,llama.cpp,subagents"]

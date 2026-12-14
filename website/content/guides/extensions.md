@@ -146,6 +146,30 @@ After built-ins, filesystem extensions keep their existing precedence; on name
 conflicts (extension names, tool names, command names) the first registration
 wins. `--no-extensions` disables directory discovery (explicit `-e` paths and
 trusted built-ins still load).
+
+## Turning extensions off
+
+`/extensions` lists every extension with its source (`built-in`, `project`,
+`user` or `explicit`) and state (`on`, `off` or `failed`). **Enter** or
+**Space** toggles one; **Escape** saves the list to `~/.tau/settings.json` and
+reloads, so the change applies at once. It is refused while Tau is working,
+because a reload replaces every extension.
+
+```json
+{ "extensions": { "disabled": ["llama.cpp"] } }
+```
+
+A disabled extension is never imported, and that includes built-ins. A file or
+folder passed with `-e` always loads. For one run, `--disable-extension NAME`
+(repeatable) or `TAU_DISABLED_EXTENSIONS=a,b` adds names without touching the
+file; such a name stays off until the next run even if `/extensions` turns it
+on. RPC clients use `get_extensions` and `set_extension_enabled`.
+
+Turning off an extension removes everything it registered, providers
+included: with the built-in `llama.cpp` off, its local models are gone until
+it is turned back on. If `settings.json` holds a value Tau cannot read there,
+Tau starts with nothing turned off and reports a warning; `/extensions` then
+refuses to save until the file is fixed.
 `/reload` awaits `session_shutdown(reason="reload")` on the outgoing
 extension generation, clears its UI, re-imports every extension and re-runs
 `setup`, then awaits `session_start(reason="reload")` on the new generation.

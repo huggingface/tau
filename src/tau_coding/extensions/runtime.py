@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from inspect import isawaitable
 from pathlib import Path
@@ -64,7 +64,9 @@ from tau_coding.extensions.api import (
     UiBridge,
 )
 from tau_coding.extensions.loader import (
+    ExtensionSource,
     ExtensionSourceMetadata,
+    ExtensionStatus,
     LoadedExtension,
     load_extensions,
     unload_extension_modules,
@@ -201,6 +203,14 @@ class InputHookOutcome:
     message: str | None = None
 
 
+_SOURCE_ORDER: dict[ExtensionSource, int] = {
+    "built-in": 0,
+    "project": 1,
+    "user": 2,
+    "explicit": 3,
+}
+
+
 class ExtensionRuntime:
     """Owns loaded extensions and dispatches events between them and a session.
 
@@ -221,8 +231,15 @@ class ExtensionRuntime:
         paths: TauPaths | None = None,
         built_in_credentials: CredentialStore | None = None,
         built_in_http_client: httpx.AsyncClient | None = None,
+        disabled_extensions: Collection[str] = (),
+        settings_problem: str | None = None,
     ) -> None:
         self._generation = ExtensionGeneration()
+        # Names turned off for this runtime (settings.json and the run's flag);
+        # they apply to built-ins and discovered extensions, not to `-e` paths.
+        self._disabled_names = frozenset(disabled_extensions)
+        # Extensions that are not running: turned off, or failed to load.
+        self._inactive: list[ExtensionStatus] = []
         self._built_in_extensions = tuple(
             built_in_extension_registry.BUILT_IN_EXTENSIONS
             if built_in_extensions is None
@@ -272,6 +289,10 @@ class ExtensionRuntime:
         self._message_renderers: dict[str, tuple[str, str, MessageRenderer]] = {}
         self._renderer_failures_reported: set[str] = set()
         self._load_diagnostics: list[ResourceDiagnostic] = []
+        if settings_problem is not None:
+            self._load_diagnostics.append(
+                ResourceDiagnostic(kind="extension", message=settings_problem, severity="warning")
+            )
         self._runtime_diagnostics: list[ResourceDiagnostic] = []
         # Keep constructor-provided paths visible until ``load`` installs the
         # authoritative resource-path snapshot.
@@ -305,8 +326,13 @@ class ExtensionRuntime:
             include_resource_dirs=include_resource_dirs,
             include_project_dir=include_project_dir,
             include_user_dir=include_user_dir,
+            disabled_names=self._disabled_names,
         )
         self._load_diagnostics.extend(result.diagnostics)
+        for entry in result.disabled:
+            self._inactive.append(ExtensionStatus(entry.name, entry.source, entry.path, "off"))
+        for entry in result.failed:
+            self._inactive.append(ExtensionStatus(entry.name, entry.source, entry.path, "failed"))
         for extension in result.extensions:
             self._setup_extension(extension)
 
@@ -316,6 +342,9 @@ class ExtensionRuntime:
             return
         self._built_ins_loaded = True
         for declaration in self._built_in_extensions:
+            if declaration.name in self._disabled_names:
+                self._inactive.append(ExtensionStatus(declaration.name, "built-in", None, "off"))
+                continue
             setup = declaration.setup
             if declaration.setup_with_context is not None:
 
@@ -364,6 +393,7 @@ class ExtensionRuntime:
         self._prompt_sections.clear()
         self._message_renderers.clear()
         self._renderer_failures_reported.clear()
+        self._inactive.clear()
         self._turn_requested = None
         self._session = None
 
@@ -439,6 +469,7 @@ class ExtensionRuntime:
         self._prompt_sections.clear()
         self._message_renderers.clear()
         self._renderer_failures_reported.clear()
+        self._inactive.clear()
         self._load_diagnostics.clear()
         self._runtime_diagnostics.clear()
         unload_extension_modules()
@@ -487,6 +518,9 @@ class ExtensionRuntime:
                     ),
                     severity="error",
                 )
+            )
+            self._inactive.append(
+                ExtensionStatus(extension.name, extension.source, extension.path, "failed")
             )
 
     def _remove_registrations(self, source_id: str) -> None:
@@ -906,6 +940,26 @@ class ExtensionRuntime:
             )
             for extension in self._extensions
         )
+
+    @property
+    def disabled_extension_names(self) -> frozenset[str]:
+        """Return the names this runtime was told to leave off."""
+        return self._disabled_names
+
+    @property
+    def extension_statuses(self) -> tuple[ExtensionStatus, ...]:
+        """Return every extension, running or not, built-ins first, then by name.
+
+        Hidden built-ins are included: this is what `/extensions` lists so a
+        bundled extension can be turned off like any other.
+        """
+        statuses = [
+            ExtensionStatus(extension.name, extension.source, extension.path, "on")
+            for extension in self._extensions
+        ]
+        statuses.extend(self._inactive)
+        statuses.sort(key=lambda status: (_SOURCE_ORDER[status.source], status.name))
+        return tuple(statuses)
 
     @property
     def diagnostics(self) -> tuple[ResourceDiagnostic, ...]:
