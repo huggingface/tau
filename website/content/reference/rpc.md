@@ -30,6 +30,38 @@ process.
 Use `agent_settled`, not `agent_end`, to decide that a run is fully idle: retries, overflow
 compaction, or queued continuations can follow `agent_end`.
 
+## Extension commands and events
+
+Extensions can add commands with `register_rpc_command` and report live state with
+`emit_event`. Built-in commands always take precedence. An extension command receives the
+request object without `type` and `id` and answers with a normal response. Extension events
+are written as soon as they happen, between prompts too:
+
+```json
+{"type":"extension_event","extension":"subagents","event":"subagent_end","data":{"id":"3f2a","status":"done"}}
+```
+
+When an extension delivers a message while the session is idle (for example a background
+subagent's `<task-notification>`), RPC mode starts a turn with it, streaming the usual events.
+`--mode json` print mode writes the same `extension_event` records inline.
+
+## Subagents
+
+The built-in [subagents](/guides/subagents/) extension adds these commands. `id` stays the
+request id, so a subagent is named by `subagentId`:
+
+| Command | Fields | Response `data` |
+| --- | --- | --- |
+| `get_subagents` | — | `enabled`, `maxDepth`, `maxConcurrent`, and `subagents` (summaries, all levels) |
+| `get_subagent_messages` | `subagentId` | `id`, `status`, `messages` (live, or read back from its transcript) |
+| `steer_subagent` | `subagentId`, `message` | the subagent summary; fails once it finished |
+| `stop_subagent` | `subagentId` | the summary; stops its own subagents too |
+| `set_subagents` | `enabled?`, `maxDepth?` | the new settings; tools change from the next run |
+
+```json
+{"id":"7","type":"stop_subagent","subagentId":"3f2a9c1d0b4e"}
+```
+
 ## Framing
 
 Split records only on LF (`\n`). A trailing CR is accepted for CRLF input. Unicode line

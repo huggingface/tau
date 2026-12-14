@@ -190,6 +190,8 @@ def setup(tau):
     tau.context.paths                 # resolved TauPaths snapshot
     tau.context.project_trusted       # bool: were this cwd's project inputs approved?
     tau.context.project_trust_resolution  # full ProjectTrustResolution, or None
+    tau.context.allowed_tool_names    # the session's --tools allowlist, or None
+    tau.context.project_extensions_enabled  # bool: --project-extensions
     tau.context.is_running, tau.context.has_ui
     tau.context.transcript   # parent conversation, deep-copied AgentMessages
 
@@ -281,7 +283,9 @@ fields are the seam for that:
   `/reload` — so the restriction cannot be bypassed by an extension tool and
   does not need to be re-applied by the host. `None` (the default) keeps every
   tool; unknown names are ignored. Pair it with `skills_enabled=False` for a
-  child that should also get no skills.
+  child that should also get no skills. To give a child no tool its parent
+  lacks, forward `tau.context.allowed_tool_names` here and
+  `tau.context.project_extensions_enabled` to `project_extensions_enabled`.
 
 ### Local-backend registrations
 
@@ -760,6 +764,27 @@ or clears (`None`/empty) a bookmark on an existing session entry using the same
 validation and append-only storage as the `/tree` label editor. It raises for an
 unknown entry ID.
 
+### Headless hosts and background work
+
+These seams matter for extensions that run work of their own while the agent is
+idle, and for clients that drive Tau headless:
+
+- `emit_event(name, data)` sends a named event with JSON data to the host. RPC
+  mode and `--mode json` write it as an `extension_event` record, at any time;
+  the TUI and text print mode ignore it.
+- `register_rpc_command(name, handler)` adds a headless command. The async
+  handler receives the request fields (without `type`/`id`) and returns the
+  response `data`; raising sends an error response. Built-in commands win.
+- `run_in_background(coroutine)` starts a task the host tracks. `tau -p` waits
+  for every tracked task, and for the turns they request through
+  `send_user_message` / `send_custom_message`, before it exits.
+- `set_disabled_tools(names)` hides tools by name from the model (an empty set
+  restores them). Each extension owns its own set and the session hides their
+  union, rebuilding the system prompt; the change applies from the next run and
+  survives `/reload`.
+
+The built-in [subagents](/guides/subagents/) extension uses all four.
+
 ### Custom message rendering
 
 To format an injected message instead of showing it as raw text, register a
@@ -872,7 +897,8 @@ See [`examples/extensions/`](https://github.com/huggingface/tau/tree/main/exampl
 - **`sidebar_status.py`** — adds and updates a host-framed sidebar section.
 - **`prompt_section.py`** — appends a labeled multi-line system-prompt section.
 
-A larger, real-world extension lives in its own repository:
+Tau ships its own subagents as a [built-in extension](/guides/subagents/).
+A larger, real-world third-party extension lives in its own repository:
 [rian-dolphin/tau-subagents](https://github.com/rian-dolphin/tau-subagents)
 ports [pi-subagents](https://github.com/tintinweb/pi-subagents) — an `agent`
 tool that spawns autonomous subagents in-process with their own tools and

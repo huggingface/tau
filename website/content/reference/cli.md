@@ -72,6 +72,8 @@ features and fixes.
 | `--auto-compact-threshold INT` | Auto-compact above this rough token estimate |
 | `-e, --extension PATH` | Load an [extension](/guides/extensions/) file or directory (repeatable) |
 | `--no-extensions` | Disable extension directory discovery (explicit `-e` paths still load) |
+| `--no-subagents` | Turn off the built-in [subagents](/guides/subagents/) for this run (sets `TAU_SUBAGENTS=0`) |
+| `--subagents-depth 1-3` | How many levels of subagents may nest below the main agent (default 2; sets `TAU_SUBAGENTS_MAX_DEPTH`) |
 | `--project-extensions` | Also load trusted `<project>/.tau/extensions`; project trust and this code opt-in are both required |
 | `-a, --approve` | Trust protected project inputs for this invocation only |
 | `-na, --no-approve` | Decline protected project inputs for this invocation only |
