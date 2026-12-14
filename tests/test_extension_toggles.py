@@ -443,3 +443,16 @@ async def test_rows_sharing_a_name_toggle_together_and_explicit_rows_do_not() ->
         await pilot.pause()
 
     assert results == [{"notes": False}]
+
+
+@pytest.mark.subagents
+async def test_turning_off_the_subagents_built_in_removes_its_tools(tmp_path: Path) -> None:
+    session = await CodingSession.load(_config(tmp_path))
+    assert "agent" in {tool.name for tool in session.tools}
+
+    await session.set_extensions_enabled({"subagents": False})
+
+    assert "agent" not in {tool.name for tool in session.tools}
+    statuses = {status.name: status.state for status in session.extension_statuses}
+    assert statuses["subagents"] == "off"
+    await session.aclose()

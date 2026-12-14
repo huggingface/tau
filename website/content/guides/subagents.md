@@ -63,6 +63,11 @@ Flags and environment variables override the file. Headless clients can change
 [RPC command](/reference/rpc/#subagents); the tool list changes from the next
 run, and subagents already running keep going.
 
+To remove the extension altogether (no tools, no RPC commands), turn it off in
+`/extensions` or list it in `settings.json` as
+`{"extensions": {"disabled": ["subagents"]}}`; `--disable-extension subagents`
+does the same for one run. See [Turning extensions off](/guides/extensions/#turning-extensions-off).
+
 ## Where transcripts go
 
 Each subagent's conversation is a normal Tau session transcript saved next to
