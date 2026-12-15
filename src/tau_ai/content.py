@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from tau_agent.messages import ImageContent, TextContent, ToolResultMessage, UserMessage
+from tau_agent.messages import (
+    CustomMessage,
+    ImageContent,
+    TextContent,
+    ToolResultMessage,
+    UserMessage,
+)
 
 NON_VISION_USER_IMAGE_PLACEHOLDER = (
     "(image omitted: current model does not support image input; image contents are "
@@ -17,9 +23,9 @@ NON_VISION_TOOL_IMAGE_PLACEHOLDER = (
 
 
 def messages_have_images(messages: Sequence[object]) -> bool:
-    """Return whether user or tool-result context contains image blocks."""
+    """Return whether user, custom or tool-result context contains image blocks."""
     return any(
-        isinstance(message, (UserMessage, ToolResultMessage))
+        isinstance(message, (UserMessage, CustomMessage, ToolResultMessage))
         and not isinstance(message.content, str)
         and any(isinstance(block, ImageContent) for block in message.content)
         for message in messages

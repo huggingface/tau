@@ -793,6 +793,41 @@ def _hang_tool(tool_started: asyncio.Event, release: asyncio.Event) -> AgentTool
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("with_tool", [False, True])
+async def test_cancel_at_message_end_preserves_completed_message(
+    tmp_path: Path, with_tool: bool
+) -> None:
+    storage = JsonlSessionStorage(tmp_path / "session.jsonl")
+    (tmp_path / "note.txt").write_text("finished", encoding="utf-8")
+    call = ToolCall(id="call-1", name="read", arguments={"path": "note.txt"})
+    response = AssistantMessage(content=[call] if with_tool else "finished")
+    provider = FakeProvider(
+        [[assistant_done(response)], [assistant_done(AssistantMessage(content="Next"))]]
+    )
+    session = await CodingSession.load(_config(tmp_path, provider, storage))
+    stream = session.prompt("go")
+    target = ToolResultMessage if with_tool else AssistantMessage
+    try:
+        async for event in stream:
+            if isinstance(event, MessageEndEvent) and isinstance(event.message, target):
+                assert event.message.text == "finished"
+                session.cancel()
+                break
+        else:
+            pytest.fail("Expected a completed message")
+    finally:
+        await stream.aclose()
+
+    # Do not let load-time repair hide a duplicate interruption or a missing reply.
+    durable = [e.message for e in await storage.read_all() if isinstance(e, MessageEntry)]
+    assert [m.text for m in durable if isinstance(m, target)] == ["finished"]
+    _assert_messages(session.messages, durable)
+    await _collect_session_events(session.prompt("continue"))
+    _assert_messages(provider.calls[-1][2], [*durable, UserMessage(content="continue")])
+    await session.aclose()
+
+
+@pytest.mark.anyio
 async def test_cancelled_prompt_teardown_persists_interrupted_tool_result(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

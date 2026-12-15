@@ -89,6 +89,8 @@ rebuild the transcript from `session.messages`.
 ## Cancellation, pickers, keybindings
 
 - Cancel with `session.cancel()` — keep consuming events until the stream ends.
+  By `message_end`, the completed reply or tool result is already in both the
+  live transcript and session history. Interrupting at that point preserves it.
 - Read picker data directly from the session: `command_registry.list_commands()`,
   `skills`, `prompt_templates`, `available_model_choices`, `available_models`,
   `available_providers`, `thinking_level`, `available_thinking_levels`,

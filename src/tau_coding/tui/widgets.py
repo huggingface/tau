@@ -12,6 +12,7 @@ from pathlib import Path
 from subprocess import TimeoutExpired, run
 from typing import Any, ClassVar, Literal, Protocol
 
+from markdown_it import MarkdownIt
 from pygments.lexers import get_lexer_by_name
 from pygments.util import ClassNotFound
 from rich.align import Align
@@ -412,6 +413,15 @@ class TauMarkdownFence(MarkdownFence):
         return Content(content.plain, spans=spans)
 
 
+class _TranscriptMarkdownParser(MarkdownIt):
+    def normalizeLink(self, url: str) -> str:
+        # MarkdownIt rejects file: links. Map only local URIs to absolute paths
+        # before validation, never to protocol-relative //host destinations.
+        if url.startswith("file:///") and not url.startswith("file:////"):
+            url = url.removeprefix("file://")
+        return super().normalizeLink(url)
+
+
 class ThemedMarkdownWidget(TextualMarkdown):
     """Textual Markdown widget reserved for Tau transcript streaming."""
 
@@ -483,7 +493,9 @@ class ThemedMarkdownWidget(TextualMarkdown):
         classes: str | None = None,
     ) -> None:
         self.tau_link_style = theme.markdown_link
-        super().__init__(markdown, classes=classes)
+        super().__init__(
+            markdown, classes=classes, parser_factory=lambda: _TranscriptMarkdownParser("gfm-like")
+        )
 
 
 # Roles rendered as free-flowing text with no left accent or role background,

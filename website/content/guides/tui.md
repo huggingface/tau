@@ -69,6 +69,7 @@ to search and run them. Common ones:
 - `/system` — show the active system prompt grouped by source in the transcript without adding it to context or session history
 - `/model` — pick the active model
 - `/tools` — search active tools by origin and open their full descriptions
+- `/extensions` — turn extensions on or off, built-ins included
 - `/compact` — summarize and shrink the context
 - `/resume`, `/tree` — open previous sessions or branch from history
 - `/prompts` — search prompt templates, insert an invocation, or edit the template file with **Ctrl+E**
@@ -206,7 +207,10 @@ session history, and print-mode transcripts retain every complete call and
 result.
 
 Markdown link hover styling underlines only the linked text, never the rest of its
-row. User message blocks use the same theme background as the prompt field and sidebar,
+row. The transcript renders local Markdown links like `[app](file:///src/app.py)`
+the same way as `[app](/src/app.py)`.
+
+User message blocks use the same theme background as the prompt field and sidebar,
 with light vertical padding so they read as blocks rather than highlighted lines.
 This visually ties submitted prompts to the composer.
 
