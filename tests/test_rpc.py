@@ -195,6 +195,52 @@ async def test_rpc_model_shape_uses_catalog_metadata(
         "contextWindow": 131072,
         "maxTokens": 32768,
         "cost": {"input": 1.0, "output": 2.0, "cacheRead": 0.0, "cacheWrite": 0.0},
+        "thinkingLevels": ["off", "minimal", "low", "medium", "high"],
+        "thinkingDefault": "medium",
+    }
+
+
+@pytest.mark.anyio
+async def test_rpc_available_models_carry_each_models_thinking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each model lists its own levels and the level a session started on it uses, so a
+    client can offer them before switching (or before starting a session)."""
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    provider_config = OpenAICompatibleProviderConfig(
+        name="local",
+        base_url="http://localhost:1234/v1",
+        models=("active", "deep", "plain"),
+        default_model="active",
+        thinking_levels=("off", "low", "medium", "high"),
+        thinking_models=("active", "deep"),
+        thinking_defaults={"deep": "high"},
+        model_metadata={"plain": ProviderModelMetadata(reasoning=False)},
+    )
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="active",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+            provider_name="local",
+            provider_settings=ProviderSettings(
+                default_provider="local", providers=(provider_config,)
+            ),
+            runtime_provider_config=provider_config,
+        )
+    )
+    stdin = StringIO('{"id":"models","type":"get_available_models"}\n')
+    stdout = StringIO()
+
+    await RpcServer(session, stdin=stdin, stdout=stdout).run()
+
+    models = json.loads(stdout.getvalue())["data"]["models"]
+    assert {m["id"]: (m["thinkingLevels"], m["thinkingDefault"]) for m in models} == {
+        "active": (["off", "low", "medium", "high"], "medium"),
+        "deep": (["off", "low", "medium", "high"], "high"),  # its remembered level
+        "plain": ([], None),
     }
 
 

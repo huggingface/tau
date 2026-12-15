@@ -60,6 +60,8 @@ class RpcSession(Protocol):
 
     def provider_config(self, provider_name: str) -> ProviderConfig | None: ...
 
+    def model_thinking(self, choice: ModelChoice) -> tuple[tuple[str, ...], str | None] | None: ...
+
     @property
     def messages(self) -> tuple[object, ...]: ...
 
@@ -753,6 +755,7 @@ def _model_wire(session: RpcSession, *, choice: ModelChoice | None = None) -> di
         else None
     )
     cost = metadata.cost if metadata is not None else {}
+    thinking = session.model_thinking(selected)
     return {
         "id": selected.model,
         "name": metadata.name if metadata is not None and metadata.name else selected.model,
@@ -779,6 +782,10 @@ def _model_wire(session: RpcSession, *, choice: ModelChoice | None = None) -> di
             "cacheRead": cost.get("cacheRead", 0.0),
             "cacheWrite": cost.get("cacheWrite", 0.0),
         },
+        # Tau's own fields: the levels Tau offers for this model (null: unknown), and
+        # the level a session started on it uses (null: none, or picked when it runs).
+        "thinkingLevels": list(thinking[0]) if thinking is not None else None,
+        "thinkingDefault": thinking[1] if thinking is not None else None,
     }
 
 
