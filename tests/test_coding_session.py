@@ -25,6 +25,7 @@ from tau_agent import (
     Usage,
     UserMessage,
 )
+from tau_agent.events import MessageStartEvent
 from tau_agent.messages import AssistantMessageDiagnostic, assistant_content
 from tau_agent.provider_events import AssistantErrorEvent
 from tau_agent.session import (
@@ -1460,7 +1461,15 @@ async def test_prompt_queues_steering_while_session_is_running(tmp_path: Path) -
     leaf_entries = [entry for entry in entries if entry.type == "leaf"]
     assert [entry.message for entry in message_entries] == list(session.messages)
     assert leaf_entries == []
-    assert not any(isinstance(event, QueueUpdateEvent) for event in run_events)
+    # The run announces the queue once more, right as it reads the steer, so clients
+    # stop showing it as waiting.
+    queue_reads = [event for event in run_events if isinstance(event, QueueUpdateEvent)]
+    assert queue_reads == [QueueUpdateEvent()]
+    read_at = run_events.index(queue_reads[0])
+    steer_start = run_events[read_at - 1]
+    assert isinstance(steer_start, MessageStartEvent)
+    assert isinstance(steer_start.message, UserMessage)
+    assert steer_start.message.text == "Queued steering"
 
 
 @pytest.mark.anyio
