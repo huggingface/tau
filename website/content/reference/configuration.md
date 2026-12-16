@@ -360,7 +360,12 @@ Provider preferences live in `~/.tau/providers.json`:
   otherwise successful HTTP 200 response. Anthropic retries `api_error`,
   `overloaded_error`, and `rate_limit_error`; OpenAI Codex retries transient
   events such as `server_is_overloaded`. In-stream errors remain terminal after
-  partial content to prevent duplicate output or tool calls. Existing session
+  partial content to prevent duplicate output or tool calls. When the retries
+  run out, the final error names what the last attempt saw: the exception type
+  and text (for example `ReadTimeout`), the HTTP status and provider message, or
+  the stream error code and message, plus the attempt count. The same text
+  appears in the TUI, RPC events, the session file, and
+  `~/.tau/logs/agent-calls.jsonl`. Existing session
   records that contain a Hugging Face route but predate route-mode metadata are
   treated as fixed, preventing an upgrade from overriding a potentially explicit
   user selection.
