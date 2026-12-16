@@ -11,7 +11,13 @@ from os import environ
 from pathlib import Path
 from typing import Literal
 
-from tau_agent.events import AgentEndEvent, AgentEvent, MessageEndEvent, ToolExecutionEndEvent
+from tau_agent.events import (
+    AgentEndEvent,
+    AgentEvent,
+    MessageEndEvent,
+    MessageStartEvent,
+    ToolExecutionEndEvent,
+)
 from tau_agent.harness import AgentHarness, AgentHarnessConfig, QueuedMessages
 from tau_agent.messages import (
     AgentMessage,
@@ -523,6 +529,8 @@ class CodingSession:
         self._persisted_message_ids: set[int] = set()
         self._ended_message_ids: set[int] = set()
         self._pending_message_writes: dict[int, _PendingMessageWrite] = {}
+        # The queue as last announced, so a run reading from it announces the change.
+        self._announced_queue: tuple[tuple[str, ...], tuple[str, ...]] = ((), ())
         self._attach_persistence_listener()
 
     @classmethod
@@ -1722,10 +1730,28 @@ class CodingSession:
 
     def queue_update_event(self) -> QueueUpdateEvent:
         """Return the current queue state as a coding-session event."""
-        return QueueUpdateEvent(
+        event = QueueUpdateEvent(
             steering=self.queued_steering_messages,
             follow_up=self.queued_follow_up_messages,
         )
+        self._announced_queue = (event.steering, event.follow_up)
+        return event
+
+    async def _queue_read_update(self, event: AgentEvent) -> QueueUpdateEvent | None:
+        """A queue update when the run just took a queued message off the queue.
+
+        Steers and follow-ups are announced when queued. The run takes them off just
+        before their message starts; without this, a client would keep showing them as
+        waiting until the run ends.
+        """
+        if not isinstance(event, MessageStartEvent) or isinstance(event.message, AssistantMessage):
+            return None
+        queued = (self.queued_steering_messages, self.queued_follow_up_messages)
+        if queued == self._announced_queue:
+            return None
+        update = self.queue_update_event()
+        await self._extension_runtime.emit_event(update)
+        return update
 
     def continue_queued(self) -> AsyncIterator[CodingSessionEvent] | None:
         """Run messages queued after the last run stopped reading its queues.
@@ -2581,6 +2607,8 @@ class CodingSession:
                     )
                 else:
                     yield retry_event
+                    if (queue_read := await self._queue_read_update(retry_event)) is not None:
+                        yield queue_read
         finally:
             aclose = getattr(retry_events, "aclose", None)
             if aclose is not None:
@@ -3700,6 +3728,8 @@ class CodingSession:
                     )
                 else:
                     yield event
+                    if (queue_read := await self._queue_read_update(event)) is not None:
+                        yield queue_read
                 # Frontends have rendered the confirmed, expanded prompt. Name
                 # the session alongside the agent's reply instead of delaying
                 # the reply's request behind the naming request.
@@ -3763,6 +3793,9 @@ class CodingSession:
                             )
                         else:
                             yield retry_event
+                            queue_read = await self._queue_read_update(retry_event)
+                            if queue_read is not None:
+                                yield queue_read
                     session_event_4 = AutoRetryEndEvent(
                         success=overflow_retry_error is None,
                         attempt=1,
@@ -3831,6 +3864,8 @@ class CodingSession:
                     )
                 else:
                     yield event
+                    if (queue_read := await self._queue_read_update(event)) is not None:
+                        yield queue_read
             if route_failure_message is not None:
                 async for failover_event in self._run_huggingface_route_failover(context=context):
                     yield failover_event
