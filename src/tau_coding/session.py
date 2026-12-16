@@ -1226,6 +1226,36 @@ class CodingSession:
             return ()
         return provider_thinking_levels(provider, model=self.model)
 
+    def model_thinking(
+        self, choice: ModelChoice
+    ) -> tuple[tuple[ThinkingLevel, ...], ThinkingLevel | None] | None:
+        """Return a model's thinking levels and the level a session started on it uses.
+
+        The level is ``None`` for a model without levels, or when Tau would pick it
+        only once the model runs. Returns ``None`` when Tau doesn't know the model's
+        levels (an unknown provider, or a dynamic model that declares none).
+        """
+        if choice == ModelChoice(self.provider_name, self.model):
+            levels = self.available_thinking_levels
+            return levels, _default_thinking_level_for_active_model(self) if levels else None
+        effective = self._provider_registry.effective(choice.provider_name)
+        if effective is not None and isinstance(effective.definition, DynamicProvider):
+            model = next((m for m in effective.definition.models if m.id == choice.model), None)
+            if model is None or model.thinking_levels is None:
+                return None
+            levels = tuple(model.thinking_levels)
+            fallback = self._config.thinking_level
+            return levels, fallback if fallback in levels else None
+        provider = self.provider_config(choice.provider_name)
+        if provider is None:
+            return None
+        levels = provider_thinking_levels(provider, model=choice.model)
+        if not levels:
+            return (), None
+        return levels, _preferred_thinking_level_for_model(
+            provider, model=choice.model, fallback=self._config.thinking_level
+        )
+
     @property
     def thinking_unavailable_reason(self) -> str | None:
         """Return why thinking controls are unavailable for the active model."""
