@@ -1921,6 +1921,116 @@ async def test_openai_codex_provider_surfaces_nested_stream_error_message() -> N
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        {"type": "response.output_text.delta", "delta": "partial"},
+        {"type": "response.reasoning.delta", "delta": "thinking"},
+        {
+            "type": "response.output_item.done",
+            "item": {"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}"},
+        },
+    ],
+)
+async def test_codex_truncated_turn_never_executes_or_replays_output(
+    fragment: dict[str, object],
+) -> None:
+    requests: list[httpx.Request] = []
+
+    async def credentials() -> OpenAICodexCredentials:
+        return OpenAICodexCredentials(access_token="test", account_id="account")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, text=f"data: {dumps(fragment)}\n\n")
+
+    messages = [UserMessage(content="go")]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICodexProvider(
+            OpenAICodexConfig(
+                credential_resolver=credentials, max_retries=1, max_retry_delay_seconds=0
+            ),
+            client=client,
+        )
+        events = await _collect(
+            run_agent_loop(
+                provider=provider,
+                model="test",
+                system="",
+                messages=messages,
+                tools=[_provider_tool("read", "Read", {})],
+                max_turns=1,
+            )
+        )
+
+    assert len(requests) == 1
+    assert not any(event.type == "tool_execution_start" for event in events)
+    reply = messages[-1]
+    assert isinstance(reply, AssistantMessage)
+    assert reply.stop_reason == "error"
+    assert "terminal event" in (reply.error_message or "")
+    if fragment["type"] == "response.output_text.delta":
+        assert reply.text == "partial"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("timeout", [False, True])
+@pytest.mark.parametrize("retries", [0, 1])
+async def test_codex_interrupted_buffered_arguments(timeout: bool, retries: int) -> None:
+    requests: list[httpx.Request] = []
+
+    async def credentials() -> OpenAICodexCredentials:
+        return OpenAICodexCredentials(access_token="test", account_id="account")
+
+    class Interrupted(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield (
+                b'data: {"type":"response.output_item.added","output_index":0,'
+                b'"item":{"type":"function_call","call_id":"c1","name":"read"}}\n\n'
+                b'data: {"type":"response.function_call_arguments.delta",'
+                b'"output_index":0,"delta":"{"}\n\n'
+            )
+            if timeout:
+                raise httpx.ReadTimeout("")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(200, stream=Interrupted())
+        return httpx.Response(200, text=_CODEX_TEXT_SSE)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICodexProvider(
+            OpenAICodexConfig(
+                credential_resolver=credentials, max_retries=retries, max_retry_delay_seconds=0
+            ),
+            client=client,
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="test", system="", messages=[UserMessage(content="go")], tools=[]
+            )
+        )
+
+    assert len(requests) == 1 + retries
+    if not retries:
+        assert isinstance(events[-1], AssistantErrorEvent)
+        expected = "ReadTimeout" if timeout else "events received: 2"
+        assert expected in (events[-1].error.error_message or "")
+        return
+
+    assert [event.type for event in events] == [
+        "start",
+        "text_start",
+        "text_delta",
+        "text_end",
+        "done",
+    ]
+    assert isinstance(events[-1], AssistantDoneEvent)
+    assert events[-1].message.text == "ok"
+
+
+@pytest.mark.anyio
 async def test_openai_codex_provider_retries_transient_stream_error() -> None:
     requests: list[httpx.Request] = []
 
