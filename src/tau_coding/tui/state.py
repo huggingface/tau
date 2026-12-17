@@ -22,6 +22,7 @@ from tau_agent.messages import (
 )
 from tau_agent.tools import AgentToolResult, ToolCall
 from tau_agent.types import JSONValue
+from tau_ai.provider_errors import assistant_error_text
 from tau_coding.extensions.api import CustomMessageMarkup, ToolCallMarkup, ToolResultMarkup
 from tau_coding.skills import Skill, parse_skill_invocation
 from tau_coding.system_prompt import SystemPromptSource
@@ -731,7 +732,7 @@ class TuiState:
     def add_assistant_error(self, message: AssistantMessage) -> None:
         """Project any partial response followed by its terminal error."""
         self.add_assistant_message(message, include_tool_calls=False)
-        text = message.error_message or "Error"
+        text = assistant_error_text(message)
         self.error = text
         self.add_item("error", f"Error: {text}")
 

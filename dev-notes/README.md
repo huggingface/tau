@@ -24,6 +24,8 @@ User-facing documentation lives in `website/content/` and is published at
   later phases use it.
 - `adr/` — architecture decision records.
 - `catalog-model-safety.md` — checklist for adding providers and models to the built-in catalog safely.
+- `provider-error-messages.md` — why every final provider error names its
+  exception type, HTTP status, or stream code instead of a bare "Error".
 - `google-stream-completion.md` — why native Google streams require an explicit
   `finishReason` before Tau reports successful completion.
 - `startup-thinking-level-fallback.md` — why startup resolves a valid thinking

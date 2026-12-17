@@ -37,8 +37,8 @@ from tau_ai.content import (
 from tau_ai.env import OpenAICompatibleConfig
 from tau_ai.events import AssistantMessageEvent
 from tau_ai.http import create_async_client
-from tau_ai.http_errors import provider_http_error_message
 from tau_ai.provider import CancellationToken
+from tau_ai.provider_errors import provider_exception_error_event, provider_http_error_event
 from tau_ai.retry import (
     RETRYABLE_TRANSPORT_ERRORS,
     provider_retry_event,
@@ -145,14 +145,12 @@ class GoogleGenerativeAIProvider:
                                 if not await wait_for_retry(delay, signal=signal):
                                     return
                                 continue
-                            yield ProviderErrorEvent(
-                                message=provider_http_error_message(
-                                    provider_name=self._config.provider_name,
-                                    status_code=response.status_code,
-                                    body=body_text,
-                                    model=model,
-                                ),
-                                data={"status_code": response.status_code, "body": body_text},
+                            yield provider_http_error_event(
+                                provider_name=self._config.provider_name,
+                                status_code=response.status_code,
+                                body=body_text,
+                                attempts=attempt + 1,
+                                model=model,
                             )
                             return
 
@@ -206,7 +204,12 @@ class GoogleGenerativeAIProvider:
                         if not await wait_for_retry(delay, signal=signal):
                             return
                         continue
-                    yield ProviderErrorEvent(message=str(exc), data={"attempts": attempt + 1})
+                    yield provider_exception_error_event(
+                        provider_name=self._config.provider_name,
+                        exc=exc,
+                        attempts=attempt + 1,
+                        model=model,
+                    )
                     return
 
         return iterator()

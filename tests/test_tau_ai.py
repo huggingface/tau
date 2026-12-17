@@ -1593,6 +1593,7 @@ async def test_openai_compatible_provider_does_not_retry_non_transient_status() 
         "status_code": 400,
         "body": '{"error":{"message":"The selected model is unavailable."}}',
         "attempts": 1,
+        "error_type": "http_status",
     }
 
 
@@ -1629,6 +1630,7 @@ async def test_openai_compatible_provider_includes_plain_http_error_body_in_mess
         "status_code": 400,
         "body": "bad request details",
         "attempts": 1,
+        "error_type": "http_status",
     }
 
 
@@ -1816,6 +1818,7 @@ async def test_openai_codex_provider_includes_http_error_detail_in_message() -> 
         "status_code": 400,
         "body": '{"error":{"message":"The requested model does not exist."}}',
         "attempts": 1,
+        "error_type": "http_status",
     }
 
 
@@ -1855,6 +1858,7 @@ async def test_openai_codex_provider_includes_plain_http_error_body_in_message()
         "status_code": 400,
         "body": "bad request details",
         "attempts": 1,
+        "error_type": "http_status",
     }
 
 
@@ -1904,9 +1908,13 @@ async def test_openai_codex_provider_surfaces_nested_stream_error_message() -> N
 
     assert isinstance(events[-1], AssistantErrorEvent)
     assert events[-1].error.error_message == (
+        "openai-codex stream error (server_is_overloaded): "
         "Our servers are currently overloaded. Please try again later."
     )
     assert events[-1].error.diagnostics[0].details == {
+        "error_type": "stream_error",
+        "error_code": "server_is_overloaded",
+        "attempts": 1,
         "event": {
             "type": "error",
             "error": {
@@ -1916,7 +1924,7 @@ async def test_openai_codex_provider_surfaces_nested_stream_error_message() -> N
                 "param": None,
             },
             "sequence_number": 2,
-        }
+        },
     }
 
 
@@ -2059,8 +2067,11 @@ async def test_openai_codex_provider_surfaces_stream_error_after_retry_exhaustio
     assert len(requests) == 2
     assert isinstance(events[-1], AssistantErrorEvent)
     assert events[-1].error.error_message == (
-        "Our servers are currently overloaded. Please try again later."
+        "openai-codex stream error (server_is_overloaded): "
+        "Our servers are currently overloaded. Please try again later. (after 2 attempts)"
     )
+    assert events[-1].error.diagnostics[0].details is not None
+    assert events[-1].error.diagnostics[0].details["attempts"] == 2
 
 
 @pytest.mark.anyio
@@ -2105,7 +2116,9 @@ async def test_openai_codex_provider_does_not_retry_non_transient_stream_error()
 
     assert len(requests) == 1
     assert isinstance(events[-1], AssistantErrorEvent)
-    assert events[-1].error.error_message == "Invalid API key."
+    assert events[-1].error.error_message == (
+        "openai-codex stream error (invalid_api_key): Invalid API key."
+    )
 
 
 @pytest.mark.anyio
@@ -2972,8 +2985,12 @@ async def test_anthropic_provider_surfaces_stream_error_after_retry_exhaustion()
 
     assert len(requests) == 3
     assert isinstance(events[-1], AssistantErrorEvent)
-    assert events[-1].error.error_message == "Overloaded"
+    assert events[-1].error.error_message == (
+        "Anthropic stream error (overloaded_error): Overloaded (after 3 attempts)"
+    )
     assert events[-1].error.diagnostics[0].details == {
+        "error_type": "stream_error",
+        "error_code": "overloaded_error",
         "event": error_event,
         "attempts": 3,
     }
@@ -3015,7 +3032,9 @@ async def test_anthropic_provider_does_not_retry_non_transient_stream_error() ->
 
     assert len(requests) == 1
     assert isinstance(events[-1], AssistantErrorEvent)
-    assert events[-1].error.error_message == "Invalid API key"
+    assert events[-1].error.error_message == (
+        "Anthropic stream error (authentication_error): Invalid API key"
+    )
 
 
 @pytest.mark.anyio
@@ -3057,7 +3076,7 @@ async def test_anthropic_provider_does_not_retry_stream_error_after_content() ->
     assert len(requests) == 1
     assert isinstance(events[-1], AssistantErrorEvent)
     assert events[-1].error.text == "partial"
-    assert events[-1].error.error_message == "Overloaded"
+    assert events[-1].error.error_message == "Anthropic stream error (overloaded_error): Overloaded"
 
 
 @pytest.mark.anyio
@@ -3148,6 +3167,7 @@ async def test_anthropic_provider_includes_http_error_detail_in_message() -> Non
         "status_code": 400,
         "body": '{"error":{"message":"model: invalid-model is not supported"}}',
         "attempts": 1,
+        "error_type": "http_status",
     }
 
 
