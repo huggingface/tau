@@ -112,6 +112,27 @@ async def test_rpc_state_matches_pi_frontend_contract(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+async def test_rpc_get_tools_lists_tau_tools_in_session_order(tmp_path: Path) -> None:
+    session = await _session(tmp_path, FakeProvider([]))
+    stdin = StringIO('{"id":"tools","type":"get_tools"}\n')
+    stdout = StringIO()
+
+    await RpcServer(session, stdin=stdin, stdout=stdout).run()
+
+    (record,) = [json.loads(line) for line in stdout.getvalue().splitlines()]
+    assert record["success"] is True
+    tools = record["data"]["tools"]
+    assert [tool["name"] for tool in tools] == [tool.name for tool in session.tools]
+    read = next(tool for tool in tools if tool["name"] == "read")
+    assert read == {
+        "name": "read",
+        "description": next(t.description for t in session.tools if t.name == "read"),
+        "source": "builtin",
+        "extension": None,
+    }
+
+
+@pytest.mark.anyio
 async def test_rpc_set_session_name_persists_rename(tmp_path: Path) -> None:
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     record = manager.create_session(cwd=tmp_path, model="fake", title="Old name")
