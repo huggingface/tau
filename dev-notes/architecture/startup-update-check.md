@@ -1,6 +1,17 @@
 # Startup update check
 
-Tau now performs a small, best-effort update check in CLI startup paths that launch the product experience: the Textual TUI and text print mode.
+## Final tau-ai release (0.4.15)
+
+The legacy CLI replaces its PyPI lookup with a local migration notice in the
+TUI and on stderr in text mode. `CI` and `TAU_NO_UPDATE_CHECK` still suppress
+startup notices. Structured output and utility commands stay quiet. `tau update`
+prints manual steps based on the installer's receipt or package metadata; it
+never launches an installer. `tau update --models` is unchanged. The two
+packages own the same files, so they cannot safely be installed side by side.
+
+## Behavior through 0.4.14
+
+Tau performs a small, best-effort update check in CLI startup paths that launch the product experience: the Textual TUI and text print mode.
 
 ## What was added
 

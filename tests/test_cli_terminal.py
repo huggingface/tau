@@ -31,7 +31,7 @@ def test_command_help_never_starts_tui(monkeypatch: pytest.MonkeyPatch, command:
         pytest.fail("Help must not prepare a session or start the TUI")
 
     monkeypatch.setattr(cli, "run_openai_tui", unexpected)
-    monkeypatch.setattr(cli, "_cached_startup_update_notice", unexpected)
+    monkeypatch.setattr(cli, "_startup_update_notice", unexpected)
     result = CliRunner().invoke(cli.app, [command, "--help"])
 
     output = Text.from_ansi(result.output).plain
@@ -58,7 +58,7 @@ def test_literal_help_tokens_remain_prompt_text(
         prompts.append(args[6])
 
     monkeypatch.setattr(cli, "run_openai_tui", fake_tui)
-    monkeypatch.setattr(cli, "_cached_startup_update_notice", lambda: None)
+    monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     result = CliRunner().invoke(cli.app, args)
 
     assert result.exit_code == 0
@@ -97,6 +97,7 @@ def test_rpc_mode_does_not_require_a_terminal(monkeypatch: pytest.MonkeyPatch) -
         pytest.fail("RPC mode must not require a terminal")
 
     monkeypatch.setattr(cli, "run_openai_rpc_mode", fake_rpc)
+    monkeypatch.setattr(cli, "_startup_update_notice", unexpected)
     monkeypatch.setattr(cli, "_require_interactive_terminal", unexpected)
     result = CliRunner().invoke(cli.app, ["--mode", "rpc"])
 
@@ -145,7 +146,7 @@ def test_headless_tui_fails_before_preparation(
 
     monkeypatch.setattr(cli, "run_tui_app", unexpected)
     monkeypatch.setattr(cli, "startup_release_notes_notice", unexpected)
-    monkeypatch.setattr(cli, "_cached_startup_update_notice", lambda: None)
+    monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     result = CliRunner().invoke(cli.app, args)
 
     output = Text.from_ansi(result.output).plain

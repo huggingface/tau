@@ -1,7 +1,16 @@
 # Tau release process
 
-Tau is published to PyPI as `tau-ai`. Publishing is intentionally tied to a
-release decision, not to every commit that lands on `main`.
+Starting with 0.5.0, releases from `main` use the PyPI name `tau`.
+
+## One-off exception: final `tau-ai` 0.4.15 release
+
+Merge the reviewed PR into a separate legacy branch based on `v0.4.14`, **not
+`main`**. When ready to publish, create the `v0.4.15` GitHub Release with
+`--target <reviewed-legacy-commit-SHA> --latest=false`. Never target `main`;
+if the tag already exists, verify it points to that exact SHA first. Keep
+`v0.5.0` as GitHub's latest release. Use the existing workflow and Trusted
+Publisher unchanged. Verify <https://pypi.org/project/tau-ai/0.4.15/>. Keep
+all previous tags and releases; don't delete or yank older PyPI versions.
 
 ## What runs on ordinary `main` commits
 
@@ -23,7 +32,7 @@ version = "0.1.0"
 
 A production release starts by intentionally changing that value.
 
-## How to publish a release
+## How to publish a regular `tau` release from `main`
 
 1. Choose the next version number.
 2. Update `[project].version` in `pyproject.toml` and any checked-in version
@@ -42,7 +51,7 @@ A production release starts by intentionally changing that value.
    package version, for example `v0.1.1`.
 7. The `Publish Python package` workflow runs from the published GitHub Release
    and uploads the package to PyPI.
-8. Verify the release at <https://pypi.org/project/tau-ai/>.
+8. Verify the release at <https://pypi.org/project/tau/>.
 
 Do not rely on the version-bump PR merge alone to publish the package. The
 release is intentionally triggered by publishing the GitHub Release.

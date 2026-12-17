@@ -29,15 +29,11 @@ there is no `tau skills` CLI command. To submit those tokens as a literal prompt
 quote them (`tau "skills --help"`) or use `tau -- skills --help`. Longer prompts
 and prompts following print-mode flags keep their literal help tokens.
 
-On TUI and text print-mode startup, Tau may show a non-blocking notice when a
-newer `tau-ai` release is available on PyPI. In the TUI, a cached result is the
-first transcript item and appears in bright yellow; when the daily check is due,
-it runs in the background after the TUI opens and the notice is added once PyPI
-answers. Run `tau update` to upgrade. Disable
-the check with `TAU_NO_UPDATE_CHECK=1`; utility commands such as `tau --version`,
-`tau update`, `tau sessions`, and `tau export` do not run it. After an upgrade,
-the TUI also adds a one-time release-notes message to the transcript with the new
-features and fixes.
+`tau-ai` 0.4.15 shows a startup notice about
+[moving to `tau` 0.5.0 or later](/quickstart/#moving-from-tau-ai) in the TUI
+and on stderr in text print mode. Set `TAU_NO_UPDATE_CHECK=1` to hide it.
+Tau also skips the notice when `CI` is set, in structured output (`json`,
+`transcript`, `rpc`), and for utility commands.
 
 ## Commands
 
@@ -45,7 +41,7 @@ features and fixes.
 | --- | --- |
 | `tau` | Open the interactive TUI |
 | `tau "<prompt>"` | Open the TUI with an initial prompt |
-| `tau update` | Upgrade Tau with the installer that owns its environment. Windows uv-tool updates are handed off and begin after Tau exits; follow the printed log path for the final result. |
+| `tau update` | In 0.4.15, print migration instructions for your installer without running an upgrade or changing any packages. |
 | `tau update --models` | Force-refresh models.dev catalogs and cache them in `~/.tau/models-store.json` without upgrading Tau. |
 | `tau install <source> [--force]` | Install a trusted local or Git extension under `~/.tau/extensions/`; `--force` replaces an existing install. |
 | `tau sessions` | List indexed sessions (id, title, model, cwd) |

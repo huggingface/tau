@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from functools import partial
 from os import environ
 from pathlib import Path
@@ -74,13 +74,9 @@ from tau_coding.session_preparation import prepare_coding_session
 from tau_coding.shell_config import load_shell_settings
 from tau_coding.thinking import THINKING_LEVELS, ThinkingLevel, normalize_thinking_level
 from tau_coding.tui import run_tui_app
-from tau_coding.update_check import (
-    UpdateNotice,
-    cached_update_notice,
-    startup_release_notes_notice,
-    startup_update_notice,
-)
-from tau_coding.updater import update_tau
+from tau_coding.update_check import UpdateNotice, startup_release_notes_notice
+from tau_coding.update_check import startup_migration_notice as _startup_update_notice
+from tau_coding.updater import migration_instructions
 from tau_coding.version import current_version as _current_version
 
 
@@ -132,7 +128,7 @@ app = typer.Typer(
 
   tau install SOURCE [--force] - Install a trusted local or Git extension.
 
-  tau update - Upgrade Tau.
+  tau update - Show how to move from tau-ai to tau.
 
   tau sessions - List indexed sessions.
 
@@ -575,8 +571,7 @@ def main(
         raise typer.Exit()
 
     if not print_requested:
-        # A due PyPI check runs in the background once the TUI is up.
-        notice = _cached_startup_update_notice()
+        notice = _startup_update_notice()
         try:
             tui_args = (
                 model,
@@ -616,9 +611,10 @@ def main(
             "a prompt can also be piped in via stdin"
         )
 
-    notice = _startup_update_notice()
-    if notice is not None and effective_output is PrintOutputMode.text:
-        typer.echo(notice.message, err=True)
+    if effective_output is PrintOutputMode.text:
+        notice = _startup_update_notice()
+        if notice is not None:
+            typer.echo(notice, err=True)
 
     try:
         print_args = (
@@ -678,7 +674,7 @@ async def run_openai_tui(
     provider_name: str | None = None,
     auto_compact_token_threshold: int | None = None,
     initial_prompt: str | None = None,
-    update_notice: UpdateNotice | None = None,
+    update_notice: UpdateNotice | str | None = None,
     extension_paths: tuple[Path, ...] = (),
     extensions_enabled: bool = True,
     project_extensions_enabled: bool = False,
@@ -692,7 +688,8 @@ async def run_openai_tui(
     _require_interactive_terminal()
     release_notes_notice = startup_release_notes_notice(_current_version())
     startup_notices = (release_notes_notice.message,) if release_notes_notice is not None else ()
-    deferred_update_notice = _deferred_startup_update_notice() if update_notice is None else None
+    if isinstance(update_notice, UpdateNotice):
+        update_notice = update_notice.message
     return await run_tui_app(
         model=model,
         cwd=cwd,
@@ -701,8 +698,7 @@ async def run_openai_tui(
         provider_name=provider_name,
         auto_compact_token_threshold=auto_compact_token_threshold,
         initial_prompt=initial_prompt,
-        startup_update_notice=update_notice.message if update_notice is not None else None,
-        deferred_startup_update_notice=deferred_update_notice,
+        startup_update_notice=update_notice,
         startup_notices=startup_notices,
         extension_paths=extension_paths,
         extensions_enabled=extensions_enabled,
@@ -712,29 +708,6 @@ async def run_openai_tui(
         trust_override=trust_override,
         thinking_level_override=thinking_level_override,
     )
-
-
-def _startup_update_notice() -> UpdateNotice | None:
-    return startup_update_notice(_current_version())
-
-
-def _cached_startup_update_notice() -> UpdateNotice | None:
-    """Return a cached update notice without contacting PyPI."""
-    notice, _check_due = cached_update_notice(_current_version())
-    return notice
-
-
-def _deferred_startup_update_notice() -> Callable[[], str | None] | None:
-    """Return a blocking PyPI check for the TUI to run when the cache is stale."""
-    _notice, check_due = cached_update_notice(_current_version())
-    if not check_due:
-        return None
-
-    def check() -> str | None:
-        notice = _startup_update_notice()
-        return notice.message if notice is not None else None
-
-    return check
 
 
 def update_models_command() -> None:
@@ -755,21 +728,8 @@ def update_models_command() -> None:
 
 
 def update_command() -> None:
-    """Upgrade Tau using the installer that manages the current environment."""
-    result = update_tau()
-    if not result.succeeded:
-        typer.echo("Could not safely update Tau:", err=True)
-        for failure in result.failures:
-            typer.echo(f"- {failure}", err=True)
-        raise typer.Exit(1)
-    if result.stdout:
-        typer.echo(result.stdout)
-    if result.stderr:
-        typer.echo(result.stderr, err=True)
-    if result.deferred:
-        typer.echo(f"Tau update handed off with: {' '.join(result.command or ())}")
-    else:
-        typer.echo(f"Tau update completed with: {' '.join(result.command or ())}")
+    """Explain the package rename without modifying the running installation."""
+    typer.echo(migration_instructions())
 
 
 def render_session_list(records: list[CodingSessionRecord]) -> None:

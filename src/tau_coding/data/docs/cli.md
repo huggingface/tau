@@ -65,6 +65,21 @@ Explicit `--provider` and `--model` overrides take precedence over a resumed
 provider-aware transcript entry. Print mode reports actionable errors instead of
 opening an interactive login or local setup flow.
 
+## Moving from tau-ai
+
+0.4.15 is the final `tau-ai` release on PyPI. In this version, `tau update`
+prints migration instructions for your installer. It does not install, remove,
+or upgrade packages. Use the same installer and environment to remove `tau-ai`,
+then [install `tau` 0.5.0 or later](https://twotimespi.dev/quickstart/#moving-from-tau-ai).
+
+The `tau` command and Python imports are unchanged. Settings, extensions, and
+sessions stay in `~/.tau` (or `TAU_HOME`). Conda and Pixi users should keep
+using `tau-ai` from conda-forge.
+
+The migration notice appears at startup in the TUI and on stderr in text print
+mode. Tau skips it when `CI` is set or `TAU_NO_UPDATE_CHECK=1`, and never
+includes it in JSON, transcript, or RPC output.
+
 ## Model catalog refresh
 
 ```bash

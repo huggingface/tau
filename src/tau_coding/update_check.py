@@ -107,6 +107,16 @@ class ReleaseNotesNotice:
         return "\n\n".join(section_blocks)
 
 
+def startup_migration_notice() -> str | None:
+    """Show the final tau-ai notice without fetching or caching release metadata."""
+    if _update_check_disabled(environ):
+        return None
+    return (
+        "Tau moved from `tau-ai` to `tau` on PyPI. "
+        "Run `tau update` for migration steps. Your settings and sessions are preserved."
+    )
+
+
 def startup_update_notice(
     current_version: str,
     *,
