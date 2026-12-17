@@ -269,7 +269,10 @@ def test_startup_release_notes_notice_reports_upgrade_once(tmp_path) -> None:
     assert notice.previous_version == "0.1.1"
     assert notice.current_version == "0.1.2"
     assert notice.notes == ("New feature", "Bug fix")
-    assert notice.message == "Tau updated to 0.1.2\n\n**New**\n- New feature\n- Bug fix"
+    assert notice.message == (
+        "Tau updated to 0.1.2\n\n- New feature\n- Bug fix\n\n"
+        "[Full changelog](https://twotimespi.dev/releases/)"
+    )
 
     second_notice = startup_release_notes_notice(
         "0.1.2",
@@ -315,19 +318,23 @@ def test_startup_release_notes_notice_survives_malformed_release_notes_file(
     assert notice.entries == ()
 
 
-def test_startup_release_notes_notice_combines_skipped_versions(tmp_path) -> None:
+def test_startup_release_notes_notice_limits_highlights_to_installed_version(tmp_path) -> None:
     state_path = tmp_path / "release-notes-state.json"
     state_path.write_text('{"last_seen_version":"0.1.0"}\n', encoding="utf-8")
     release_notes = (
-        ReleaseNotesEntry(
-            version="0.1.2",
-            date=None,
-            sections=(ReleaseNoteSection(title="New", items=("Second change",)),),
-        ),
+        ReleaseNotesEntry(version="invalid", date=None, sections=()),
         ReleaseNotesEntry(
             version="0.1.1",
             date=None,
-            sections=(ReleaseNoteSection(title="Fixed", items=("First change",)),),
+            sections=(ReleaseNoteSection(title="Fixed", items=("Skipped fix",)),),
+        ),
+        ReleaseNotesEntry(
+            version="0.1.2.0",  # PEP 440 equivalent to the installed version
+            date=None,
+            sections=(
+                ReleaseNoteSection(title="New", items=("First", "Second")),
+                ReleaseNoteSection(title="Fixed", items=("Third", "Fourth")),
+            ),
         ),
         ReleaseNotesEntry(
             version="0.1.3",
@@ -343,7 +350,34 @@ def test_startup_release_notes_notice_combines_skipped_versions(tmp_path) -> Non
     )
 
     assert notice is not None
-    assert notice.notes == ("First change", "Second change")
+    assert notice.entries == (release_notes[2],)
+    assert notice.notes == ("First", "Second", "Third")
+    assert notice.message == (
+        "Tau updated to 0.1.2\n\n- First\n- Second\n- Third\n\n"
+        "[Full changelog](https://twotimespi.dev/releases/)"
+    )
+
+
+def test_startup_release_notes_notice_does_not_substitute_an_older_release(tmp_path) -> None:
+    state_path = tmp_path / "release-notes-state.json"
+    state_path.write_text('{"last_seen_version":"0.1.1"}\n', encoding="utf-8")
+    notice = startup_release_notes_notice(
+        "0.1.2.post1",
+        state_path=state_path,
+        release_notes=(
+            ReleaseNotesEntry(
+                version="0.1.2",
+                date=None,
+                sections=(ReleaseNoteSection(title="New", items=("Stale change",)),),
+            ),
+        ),
+    )
+
+    assert notice is not None
+    assert notice.entries == ()
+    assert notice.message == (
+        "Tau updated to 0.1.2.post1\n\n[Full changelog](https://twotimespi.dev/releases/)"
+    )
 
 
 def test_release_notes_between_ignores_future_versions() -> None:

@@ -37,9 +37,11 @@ first transcript item and appears in bright yellow; when the daily check is due,
 it runs in the background after the TUI opens and the notice is added once PyPI
 answers. Run `tau update` to upgrade. Disable
 the check with `TAU_NO_UPDATE_CHECK=1`; utility commands such as `tau --version`,
-`tau update`, `tau sessions`, and `tau export` do not run it. After an upgrade,
-the TUI also adds a one-time release-notes message to the transcript with the new
-features and fixes.
+`tau update`, `tau sessions`, and `tau export` do not run it.
+
+The first time you open the TUI after an upgrade, it shows up to three highlights
+from the installed version only. The message links to the [full changelog](/releases/)
+for any releases you skipped. Fresh installs don't show this message.
 
 ## Commands
 
