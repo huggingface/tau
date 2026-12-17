@@ -46,13 +46,17 @@ if [ -z "$uv_bin" ]; then
     uv_bin=$(find_uv || true)
     if [ -z "$uv_bin" ]; then
         printf '%s\n' "Error: uv was installed but its executable could not be found." >&2
-        printf '%s\n' "Open a new terminal and run: uv tool install tau-ai" >&2
+        printf '%s\n' "Open a new terminal and run: uv tool install tau" >&2
         exit 1
     fi
 fi
 
 printf '%s\n' "Installing Tau with $uv_bin ..."
-"$uv_bin" tool install tau-ai
+"$uv_bin" tool install tau || {
+    status=$?
+    printf '%s\n' "Already have tau-ai? See https://twotimespi.dev/quickstart/#moving-from-tau-ai" >&2
+    exit "$status"
+}
 
 tool_bin=$("$uv_bin" tool dir --bin)
 tau_bin="$tool_bin/tau"
