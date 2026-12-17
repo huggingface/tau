@@ -166,7 +166,8 @@ file; such a name stays off until the next run even if `/extensions` turns it
 on. `--enable-extension NAME` or `TAU_ENABLED_EXTENSIONS=a,b` does the opposite:
 it loads names the file turns off, so a launcher can keep an extension it needs
 while the TUI leaves it off. If both flags name an extension, it stays off. RPC
-clients use `get_extensions` and `set_extension_enabled`.
+clients use `get_extensions` and `set_extension_enabled`, and `get_tools` to see
+which extension each tool comes from.
 
 Turning off an extension removes everything it registered, providers
 included: with the built-in `llama.cpp` off, its local models are gone until

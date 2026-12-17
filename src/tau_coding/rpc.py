@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from tau_agent.messages import AssistantMessage, UserMessage
 from tau_agent.session import JsonlSessionStorage
 from tau_agent.session.entries import SessionEntry
+from tau_agent.tools import AgentTool
 from tau_agent.types import JSONValue
 from tau_coding.commands import CommandRegistry
 from tau_coding.events import CodingSessionEvent
@@ -100,6 +101,12 @@ class RpcSession(Protocol):
 
     @property
     def extension_statuses(self) -> tuple[ExtensionStatus, ...]: ...
+
+    @property
+    def tools(self) -> tuple[AgentTool, ...]: ...
+
+    @property
+    def extension_tool_sources(self) -> dict[str, str]: ...
 
     @property
     def state(self) -> object: ...
@@ -518,6 +525,11 @@ class RpcServer:
                     request_id, command_type, {"extensions": _extensions_wire(self._session)}
                 )
                 return
+            if command_type == "get_tools":
+                await self._response(
+                    request_id, command_type, {"tools": _tools_wire(self._session)}
+                )
+                return
             if command_type == "set_extension_enabled":
                 name = _required_string(command, "name")
                 enabled = _required_bool(command, "enabled")
@@ -798,6 +810,22 @@ def _extensions_wire(session: RpcSession) -> list[dict[str, object]]:
             "state": status.state,
         }
         for status in session.extension_statuses
+    ]
+
+
+def _tools_wire(session: RpcSession) -> list[dict[str, object]]:
+    # The visible tools in the order the model sees them. The extension runtime
+    # records which extension registered each tool (an override of a built-in
+    # name included); every other tool is one of Tau's own.
+    sources = session.extension_tool_sources
+    return [
+        {
+            "name": tool.name,
+            "description": tool.description,
+            "source": "extension" if tool.name in sources else "builtin",
+            "extension": sources.get(tool.name),
+        }
+        for tool in session.tools
     ]
 
 

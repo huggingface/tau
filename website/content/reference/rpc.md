@@ -24,7 +24,7 @@ The protocol supports Pi-compatible prompting (`prompt`, `steer`, `follow_up`, `
 and message inspection, complete Pi-shaped model references, model and thinking cycling,
 auto-compaction control, direct shell commands, HTML export, new/resumed sessions, entry cursors,
 session statistics and trees, forking, last-assistant lookup, session naming, command
-discovery, and turning extensions on or off. Unknown commands and invalid arguments return `success: false` without stopping the
+and tool discovery, and turning extensions on or off. Unknown commands and invalid arguments return `success: false` without stopping the
 process.
 
 Use `agent_settled`, not `agent_end`, to decide that a run is fully idle: retries, overflow
@@ -76,6 +76,20 @@ is streaming or for an unknown name.
 
 `state` is `on`, `off` (turned off by settings or `--disable-extension`) or `failed` (import or
 setup raised).
+
+## Tools
+
+`get_tools` lists the tools the model gets on its next run, in the order it sees them. `source`
+is `builtin` for Tau's own tools and `extension` for a tool an extension registered, built-in
+extensions included; `extension` names it (`null` for built-in tools). An extension tool that
+replaces a built-in of the same name counts as the extension's. Tools an extension hides (such
+as `agent` while subagents are off) are left out, and the list follows `set_extension_enabled`
+and reloads.
+
+```json
+{"id":"1","type":"get_tools"}
+{"id":"1","type":"response","command":"get_tools","success":true,"data":{"tools":[{"name":"read","description":"Read a file…","source":"builtin","extension":null},{"name":"agent","description":"Start a subagent…","source":"extension","extension":"subagents"}]}}
+```
 
 ## Framing
 

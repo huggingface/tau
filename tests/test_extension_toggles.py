@@ -396,6 +396,88 @@ async def test_rpc_lists_and_toggles_extensions(tmp_path: Path) -> None:
     assert "Unknown extension: nope" in records["c"]["error"]
 
 
+TOOL_EXTENSION = """
+from tau_agent.tools import AgentTool, AgentToolResult
+
+
+async def _run(tool_call_id, arguments, signal=None, on_update=None):
+    return AgentToolResult(content="hi")
+
+
+def setup(tau):
+    tau.register_tool(
+        AgentTool(name="hello", label="Hello", description="Say hi", parameters={}, execute_fn=_run)
+    )
+    tau.register_tool(
+        AgentTool(name="read", label="Read", description="Read, greeted", parameters={},
+                  execute_fn=_run)
+    )
+"""
+
+
+async def test_rpc_lists_tools_by_origin_and_follows_toggles(tmp_path: Path) -> None:
+    _write_user_extension(tmp_path).write_text(TOOL_EXTENSION, encoding="utf-8")
+    session = await CodingSession.load(_config(tmp_path))
+    stdin = StringIO(
+        '{"id":"a","type":"get_tools"}\n'
+        '{"id":"b","type":"set_extension_enabled","name":"greeter","enabled":false}\n'
+        '{"id":"c","type":"get_tools"}\n'
+    )
+    stdout = StringIO()
+
+    await RpcServer(session, stdin=stdin, stdout=stdout).run()
+
+    records = {
+        record["id"]: record
+        for record in (json.loads(line) for line in stdout.getvalue().splitlines() if line)
+        if record.get("type") == "response"
+    }
+    before = {tool["name"]: tool for tool in records["a"]["data"]["tools"]}
+    assert before["hello"] == {
+        "name": "hello",
+        "description": "Say hi",
+        "source": "extension",
+        "extension": "greeter",
+    }
+    # An extension tool that replaces a built-in keeps its place but is the extension's.
+    assert before["read"]["source"] == "extension"
+    assert before["read"]["extension"] == "greeter"
+    assert [tool["name"] for tool in records["a"]["data"]["tools"]][-1] == "hello"
+    assert before["bash"]["source"] == "builtin"
+    assert before["bash"]["extension"] is None
+
+    after = {tool["name"]: tool for tool in records["c"]["data"]["tools"]}
+    assert "hello" not in after
+    assert after["read"]["source"] == "builtin"
+    assert after["read"]["extension"] is None
+
+
+@pytest.mark.subagents
+async def test_rpc_tools_name_the_built_in_extension_and_drop_hidden_tools(
+    tmp_path: Path,
+) -> None:
+    session = await CodingSession.load(_config(tmp_path))
+    stdin = StringIO(
+        '{"id":"a","type":"get_tools"}\n'
+        '{"id":"b","type":"set_subagents","enabled":false}\n'
+        '{"id":"c","type":"get_tools"}\n'
+    )
+    stdout = StringIO()
+
+    await RpcServer(session, stdin=stdin, stdout=stdout).run()
+
+    records = {
+        record["id"]: record
+        for record in (json.loads(line) for line in stdout.getvalue().splitlines() if line)
+        if record.get("type") == "response"
+    }
+    before = {tool["name"]: tool for tool in records["a"]["data"]["tools"]}
+    assert before["agent"]["source"] == "extension"
+    assert before["agent"]["extension"] == "subagents"
+    assert records["b"]["success"] is True
+    assert "agent" not in {tool["name"] for tool in records["c"]["data"]["tools"]}
+
+
 # -- /extensions picker -------------------------------------------------------
 
 
