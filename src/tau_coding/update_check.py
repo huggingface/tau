@@ -14,8 +14,8 @@ from packaging.version import InvalidVersion, Version
 
 from tau_ai.http import get_json
 from tau_coding.paths import TauPaths
+from tau_coding.version import PYPI_PACKAGE_NAME
 
-PYPI_PACKAGE_NAME = "tau-ai"
 PYPI_JSON_URL = f"https://pypi.org/pypi/{PYPI_PACKAGE_NAME}/json"
 UPDATE_CHECK_INTERVAL = timedelta(days=1)
 UPDATE_CHECK_FAILURE_RETRY_INTERVAL = timedelta(hours=1)
@@ -273,7 +273,8 @@ def fetch_latest_pypi_version(*, fetcher: Fetcher | None = None) -> str | None:
 
 def default_update_check_cache_path(paths: TauPaths | None = None) -> Path:
     """Return the on-disk cache path for startup update checks."""
-    return (paths or TauPaths()).home / "cache" / "update-check.json"
+    # Legacy tau-ai installs use update-check.json in the same Tau home.
+    return (paths or TauPaths()).home / "cache" / f"update-check-{PYPI_PACKAGE_NAME}.json"
 
 
 def default_release_notes_state_path(paths: TauPaths | None = None) -> Path:

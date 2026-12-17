@@ -1,11 +1,11 @@
 from datetime import UTC, datetime, timedelta
 
 from tau_coding.update_check import (
-    PYPI_JSON_URL,
     UPDATE_CHECK_TIMEOUT_SECONDS,
     ReleaseNoteSection,
     ReleaseNotesEntry,
     cached_update_notice,
+    default_update_check_cache_path,
     fetch_latest_pypi_version,
     load_release_notes,
     release_notes_between,
@@ -34,7 +34,12 @@ def test_startup_update_notice_reports_newer_stable_release(tmp_path) -> None:
     assert notice.latest_version == "0.2.0"
     assert "Tau 0.2.0 is available (installed: 0.1.0)" in notice.message
     assert "Run `tau update` to upgrade" in notice.message
-    assert calls == [(PYPI_JSON_URL, UPDATE_CHECK_TIMEOUT_SECONDS)]
+    assert notice.package_name == "tau"
+    assert calls == [("https://pypi.org/pypi/tau/json", UPDATE_CHECK_TIMEOUT_SECONDS)]
+
+
+def test_update_check_does_not_share_the_tau_ai_cache() -> None:
+    assert default_update_check_cache_path().name == "update-check-tau.json"
 
 
 def test_startup_update_notice_is_quiet_when_current(tmp_path) -> None:
