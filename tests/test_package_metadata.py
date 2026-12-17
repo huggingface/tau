@@ -4,6 +4,8 @@ import tomllib
 from pathlib import Path
 from zipfile import ZipFile
 
+from tau_coding.version import current_version
+
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_NOTES_SOURCE_PATH = ROOT / "src" / "tau_coding" / "data" / "release-notes" / "releases.json"
 RELEASE_NOTES_WHEEL_PATH = "tau_coding/data/release-notes/releases.json"
@@ -24,6 +26,14 @@ def test_python_version_floor_matches_package_metadata() -> None:
     assert pyproject["tool"]["ruff"]["target-version"] == "py312"
     assert pyproject["tool"]["mypy"]["python_version"] == "3.12"
     assert (ROOT / ".python-version").read_text(encoding="utf-8").strip() == "3.12"
+
+
+def test_installed_tau_matches_project_metadata() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+
+    assert project["name"] == "tau"
+    assert project["scripts"]["tau"] == "tau_coding.cli:app"
+    assert current_version() == project["version"]
 
 
 def test_current_version_has_release_notes() -> None:

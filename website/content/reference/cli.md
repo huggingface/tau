@@ -30,7 +30,9 @@ quote them (`tau "skills --help"`) or use `tau -- skills --help`. Longer prompts
 and prompts following print-mode flags keep their literal help tokens.
 
 On TUI and text print-mode startup, Tau may show a non-blocking notice when a
-newer `tau-ai` release is available on PyPI. In the TUI, a cached result is the
+newer release of its PyPI package is available. Starting with 0.5.0, that package
+is `tau` (see [Moving from tau-ai](/quickstart/#moving-from-tau-ai)).
+In the TUI, a cached result is the
 first transcript item and appears in bright yellow; when the daily check is due,
 it runs in the background after the TUI opens and the notice is added once PyPI
 answers. Run `tau update` to upgrade. Disable

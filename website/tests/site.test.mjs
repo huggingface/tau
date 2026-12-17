@@ -43,6 +43,22 @@ test("all Markdown routes and static hosting artifacts exist", async () => {
   );
 });
 
+test("the homepage and both installers use the tau PyPI package", async () => {
+  const home = await readFile(path.join(dist, "index.html"), "utf8");
+  assert.ok(home.includes('data-cmd="uv tool install tau"'));
+  for (const file of ["install.sh", "install.ps1"]) {
+    const script = await readFile(path.join(dist, file), "utf8");
+    assert.match(script, / tool install tau(?:\s|$)/, file);
+    assert.ok(script.includes('run: uv tool install tau"'), file);
+    assert.ok(script.includes("/quickstart/#moving-from-tau-ai"), file);
+    assert.doesNotMatch(
+      script,
+      /tool install tau-ai|--force|tool uninstall/,
+      file,
+    );
+  }
+});
+
 test("built HTML contains no Hugo syntax or unresolved template values, and local links resolve", async () => {
   for (const file of (await files(dist)).filter((file) =>
     file.endsWith(".html"),

@@ -404,16 +404,16 @@ def test_update_command_upgrades_without_startup_check(monkeypatch: pytest.Monke
         cli,
         "update_tau",
         lambda: UpdateResult(
-            command=("uv", "tool", "install", "tau-ai@0.2.4"),
-            stdout="Updated tau-ai",
+            command=("uv", "tool", "install", "tau@0.5.1"),
+            stdout="Updated tau",
         ),
     )
 
     result = CliRunner().invoke(app, ["update"])
 
     assert result.exit_code == 0
-    assert "Updated tau-ai" in result.stdout
-    assert "Tau update completed with: uv tool install tau-ai@0.2.4" in result.stdout
+    assert "Updated tau" in result.stdout
+    assert "Tau update completed with: uv tool install tau@0.5.1" in result.stdout
 
 
 def test_update_models_force_refreshes_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -444,7 +444,7 @@ def test_update_command_reports_windows_handoff_without_claiming_completion(
         cli,
         "update_tau",
         lambda: UpdateResult(
-            command=("uv", "tool", "install", "tau-ai@0.2.4"),
+            command=("uv", "tool", "install", "tau@0.5.1"),
             stdout="Tau update is scheduled and will start after this process exits.",
             deferred=True,
         ),
