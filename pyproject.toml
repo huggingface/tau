@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tau-ai"
-version = "0.4.14"
-description = "A Python implementation of a minimalist Pi-style coding-agent harness."
+version = "0.4.15"
+description = "Tau has moved to the tau package on PyPI. Run tau update for migration instructions."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -24,6 +24,7 @@ dependencies = [
 ]
 
 [project.urls]
+"Migration guide" = "https://twotimespi.dev/quickstart/#moving-from-tau-ai"
 Homepage = "https://twotimespi.dev"
 Documentation = "https://twotimespi.dev"
 Repository = "https://github.com/huggingface/tau"

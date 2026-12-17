@@ -9,6 +9,9 @@ minutes.
 
 ## 1. Install Tau
 
+Already using `tau-ai` from PyPI? [Migrate first](#moving-from-tau-ai).
+For a fresh install, use `tau` 0.5.0 or later.
+
 Tau is a Python tool requiring Python 3.12 or newer. Its installer uses
 [`uv`](https://docs.astral.sh/uv/) to create an isolated environment and installs
 `uv` first when it is not already available.
@@ -28,7 +31,8 @@ irm https://twotimespi.dev/install.ps1 | iex
 The installer announces before installing `uv`, never uses `sudo`, verifies the
 installed `tau` command, and tells you if you need to restart your shell for a
 `PATH` update. To review code before executing it, download and inspect
-[`install.sh`](/install.sh) or [`install.ps1`](/install.ps1) first.
+[`install.sh`](https://twotimespi.dev/install.sh) or
+[`install.ps1`](https://twotimespi.dev/install.ps1) first.
 
 Check it worked:
 
@@ -37,35 +41,26 @@ tau --version
 ```
 
 > [!TIP] Already have a package manager?
-> Install Tau directly with `uv tool install tau-ai`, `pipx install tau-ai`, or
-> `python -m pip install tau-ai`.
+> Install Tau directly with `uv tool install tau`, `pipx install tau`, or
+> `python -m pip install tau`.
 
-### Upgrade Tau
+### Moving from tau-ai
 
-For a normal install, let Tau detect and reuse the installer that owns its environment:
+`tau-ai` 0.4.15 is the final release under that name on PyPI. Its `tau update`
+command prints instructions for your installer without changing any packages.
+Both packages provide the `tau` command, so remove `tau-ai` first using the
+original installer and environment. Don't use `--force`.
 
-```bash
-tau update
-```
+| Installer | Remove first | Then install |
+| --- | --- | --- |
+| uv tool (including the website installers) | `uv tool uninstall tau-ai` | `uv tool install tau` |
+| pipx | `pipx uninstall tau-ai` | `pipx install tau` |
+| pip | `python -m pip uninstall tau-ai` | `python -m pip install tau` |
+| uv pip | `uv pip uninstall tau-ai` | `uv pip install tau` |
 
-Tau reuses uv or pipx when their environment receipt is present. For uv tools,
-it installs the latest stable version explicitly so an older version pin cannot
-block the update. For ordinary Python installs, standard package metadata tells
-Tau whether to use uv or pip, and Tau targets the exact Python environment
-running it. It stops instead of
-switching installers for editable, direct-URL, Conda/Pixi, or unrecognized
-installations.
-
-If you installed a local checkout with `uv tool install --editable .`, run the
-install command again after pulling changes:
-
-```bash
-uv tool install --editable --force .
-```
-
-Editable installs expose source changes immediately, but installed package
-metadata (including the version), dependencies, and entry points are refreshed
-only when uv reinstalls the tool.
+Check for 0.5.0 or later with `tau --version`. Python imports are unchanged;
+settings, extensions, and sessions stay in `~/.tau` (or `TAU_HOME`). Conda and
+Pixi users should keep using `tau-ai` from conda-forge.
 
 ## 2. Connect a model
 

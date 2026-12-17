@@ -1,5 +1,14 @@
 [
   {
+    "version": "0.4.15",
+    "date": "2026-12-17",
+    "sections": {
+      "Changed": [
+        "This is the last tau-ai release on PyPI. If you manage dependencies in a project, replace tau-ai with tau>=0.5.0 and refresh your lockfile. Python imports and the tau command are unchanged."
+      ]
+    }
+  },
+  {
     "version": "0.4.14",
     "date": "2026-12-12",
     "sections": {

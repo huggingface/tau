@@ -35,7 +35,6 @@ from tau_coding.update_check import (
     ReleaseNotesNotice,
     UpdateNotice,
 )
-from tau_coding.updater import UpdateResult
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
@@ -364,26 +363,15 @@ def test_version_command_does_not_check_for_updates(monkeypatch: pytest.MonkeyPa
     assert result.stdout.strip() == "tau 1.2.3"
 
 
-def test_update_command_upgrades_without_startup_check(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        cli,
-        "_startup_update_notice",
-        lambda: (_ for _ in ()).throw(AssertionError("no update check")),
-    )
-    monkeypatch.setattr(
-        cli,
-        "update_tau",
-        lambda: UpdateResult(
-            command=("uv", "tool", "install", "tau-ai@0.2.4"),
-            stdout="Updated tau-ai",
-        ),
-    )
+def test_update_command_only_prints_migration_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "_startup_update_notice", lambda: pytest.fail("no startup check"))
+    monkeypatch.setattr(cli, "migration_instructions", lambda: "Manual migration steps")
 
-    result = CliRunner().invoke(app, ["update"])
+    result = CliRunner().invoke(app, ["update"], env={"TAU_NO_UPDATE_CHECK": "1"})
 
     assert result.exit_code == 0
-    assert "Updated tau-ai" in result.stdout
-    assert "Tau update completed with: uv tool install tau-ai@0.2.4" in result.stdout
+    assert result.stdout.strip() == "Manual migration steps"
+    assert result.stderr == ""
 
 
 def test_update_models_force_refreshes_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -407,42 +395,30 @@ def test_update_models_force_refreshes_catalog(monkeypatch: pytest.MonkeyPatch) 
     assert "Model catalogs refreshed: 42 models" in result.stdout
 
 
-def test_update_command_reports_windows_handoff_without_claiming_completion(
-    monkeypatch: pytest.MonkeyPatch,
+def test_print_mode_writes_migration_notice_to_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_run_openai_print_mode(
+        prompt: str,
+        model: str | None,
+        cwd: Path,
+        output: PrintOutputMode,
+        provider_name: str | None,
+        *extra: object,
+    ) -> bool:
+        del prompt, model, cwd, output, provider_name, extra
+        return True
+
+    monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
+    result = CliRunner().invoke(app, ["-p", "hello"], env={"CI": "", "TAU_NO_UPDATE_CHECK": ""})
+
+    assert result.exit_code == 0
+    assert "tau-ai" in result.stderr and "tau update" in result.stderr
+    assert result.stdout == ""
+
+
+@pytest.mark.parametrize("mode", ["json", "transcript"])
+def test_structured_print_suppresses_migration_notice(
+    monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    monkeypatch.setattr(
-        cli,
-        "update_tau",
-        lambda: UpdateResult(
-            command=("uv", "tool", "install", "tau-ai@0.2.4"),
-            stdout="Tau update is scheduled and will start after this process exits.",
-            deferred=True,
-        ),
-    )
-
-    result = CliRunner().invoke(app, ["update"])
-
-    assert result.exit_code == 0
-    assert "scheduled" in result.stdout
-    assert "Tau update handed off with:" in result.stdout
-    assert "Tau update completed" not in result.stdout
-
-
-def test_update_command_reports_installer_failures(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        cli,
-        "update_tau",
-        lambda: UpdateResult(command=None, failures=("uv: not found", "pipx: not found")),
-    )
-
-    result = CliRunner().invoke(app, ["update"])
-
-    assert result.exit_code == 1
-    assert "Could not safely update Tau" in result.stderr
-    assert "uv: not found" in result.stderr
-
-
-def test_print_mode_writes_update_notice_to_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
     async def fake_run_openai_print_mode(
         prompt: str,
         model: str | None,
@@ -454,39 +430,10 @@ def test_print_mode_writes_update_notice_to_stderr(monkeypatch: pytest.MonkeyPat
         del prompt, model, cwd, output, provider_name, extra
         return True
 
-    monkeypatch.setattr(
-        cli,
-        "_startup_update_notice",
-        lambda: UpdateNotice(current_version="0.1.0", latest_version="0.2.0"),
-    )
+    monkeypatch.setattr(cli, "_startup_update_notice", lambda: pytest.fail("no startup check"))
     monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
 
-    result = CliRunner().invoke(app, ["-p", "hello"])
-
-    assert result.exit_code == 0
-    assert "Tau 0.2.0 is available (installed: 0.1.0)" in result.stderr
-
-
-def test_json_print_mode_suppresses_update_notice(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_run_openai_print_mode(
-        prompt: str,
-        model: str | None,
-        cwd: Path,
-        output: PrintOutputMode,
-        provider_name: str | None,
-        *extra: object,
-    ) -> bool:
-        del prompt, model, cwd, output, provider_name, extra
-        return True
-
-    monkeypatch.setattr(
-        cli,
-        "_startup_update_notice",
-        lambda: UpdateNotice(current_version="0.1.0", latest_version="0.2.0"),
-    )
-    monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
-
-    result = CliRunner().invoke(app, ["-p", "--mode", "json", "hello"])
+    result = CliRunner().invoke(app, ["-p", "--mode", mode, "hello"])
 
     assert result.exit_code == 0
     assert result.stderr == ""
@@ -545,59 +492,30 @@ def test_cli_without_prompt_invokes_tui_runner(
     assert calls == [(None, tmp_path, None, False, None, None, None)]
 
 
-def test_tui_startup_does_not_wait_for_pypi_update_check(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("disable", [None, "CI", "TAU_NO_UPDATE_CHECK"])
+def test_tui_migration_notice_is_local_and_respects_opt_out(
+    monkeypatch: pytest.MonkeyPatch, disable: str | None
 ) -> None:
     notices: list[object] = []
 
-    async def fake_run_openai_tui(*args: object, **kwargs: object) -> None:
-        del kwargs
-        notices.append(args[7])
+    async def fake_run_tui_app(**kwargs: object) -> None:
+        assert kwargs.get("deferred_startup_update_notice") is None
+        notices.append(kwargs["startup_update_notice"])
 
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(
-        cli,
-        "_startup_update_notice",
-        lambda: (_ for _ in ()).throw(AssertionError("no blocking update check")),
-    )
-    monkeypatch.setattr(
-        cli,
-        "cached_update_notice",
-        lambda version: (UpdateNotice(current_version=version, latest_version="9.9.9"), False),
-    )
-    monkeypatch.setattr(cli, "run_openai_tui", fake_run_openai_tui)
-
-    result = CliRunner().invoke(app, [])
+    monkeypatch.setattr(cli, "_require_interactive_terminal", lambda: None)
+    monkeypatch.setattr(cli, "run_tui_app", fake_run_tui_app)
+    env = {"CI": "", "TAU_NO_UPDATE_CHECK": ""}
+    if disable:
+        env[disable] = "1"
+    result = CliRunner().invoke(app, [], env=env)
 
     assert result.exit_code == 0
-    assert [getattr(notice, "latest_version", None) for notice in notices] == ["9.9.9"]
-
-
-@pytest.mark.anyio
-async def test_run_openai_tui_defers_due_update_check_to_the_app(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    deferred_checks: list[object] = []
-    monkeypatch.setattr(cli, "_require_interactive_terminal", lambda: None)
-
-    async def fake_run_tui_app(**kwargs: object) -> None:
-        deferred_checks.append(kwargs["deferred_startup_update_notice"])
-
-    monkeypatch.setattr(cli, "run_tui_app", fake_run_tui_app)
-    monkeypatch.setattr(cli, "startup_release_notes_notice", lambda version: None)
-    monkeypatch.setattr(cli, "_current_version", lambda: "0.1.0")
-    monkeypatch.setattr(cli, "cached_update_notice", lambda version: (None, True))
-    monkeypatch.setattr(
-        cli,
-        "_startup_update_notice",
-        lambda: UpdateNotice(current_version="0.1.0", latest_version="0.2.0"),
-    )
-
-    await cli.run_openai_tui(model=None, cwd=tmp_path)
-
-    [check] = deferred_checks
-    assert callable(check)
-    assert check() == UpdateNotice(current_version="0.1.0", latest_version="0.2.0").message
+    [notice] = notices
+    if disable:
+        assert notice is None
+    else:
+        assert isinstance(notice, str)
+        assert "tau-ai" in notice and "tau update" in notice
 
 
 def test_cli_prints_resume_hint_after_tui_exit(

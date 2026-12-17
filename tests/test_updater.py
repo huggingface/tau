@@ -32,6 +32,58 @@ def test_detect_install_method_uses_receipts_before_installer_metadata(tmp_path:
     assert detect_install_method(tmp_path, installer="pip") == "pipx"
 
 
+@pytest.mark.parametrize(
+    ("receipt", "installer", "command"),
+    [
+        ("uv-receipt.toml", "uv", "uv tool"),
+        ("pipx_metadata.json", "pip", "pipx"),
+        (None, "uv", "uv pip"),
+        (None, "pip", "python -m pip"),
+    ],
+)
+def test_migration_instructions_match_installer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    receipt: str | None,
+    installer: str,
+    command: str,
+) -> None:
+    if receipt:
+        (tmp_path / receipt).touch()
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(updater, "_distribution_file", {"INSTALLER": installer}.get)
+
+    text = updater.migration_instructions()
+
+    assert f"{command} uninstall tau-ai\n{command} install tau\n" in text
+    assert "tau --version" in text
+    assert "--force" not in text
+    assert "settings" in text and "sessions" in text
+
+
+@pytest.mark.parametrize("mode", ["conda", "direct", "unknown"])
+def test_migration_instructions_do_not_guess_unsafe_installer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    metadata = {"INSTALLER": "pip"}
+    if mode == "conda":
+        (tmp_path / "conda-meta").mkdir()
+    elif mode == "direct":
+        (tmp_path / "uv-receipt.toml").touch()
+        metadata["direct_url.json"] = '{"url":"file:///private/checkout"}'
+    else:
+        metadata.clear()
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(updater, "_distribution_file", metadata.get)
+
+    text = updater.migration_instructions()
+
+    assert "https://twotimespi.dev/quickstart/#moving-from-tau-ai" in text
+    assert " uninstall tau-ai" not in text
+    assert " install tau" not in text
+    assert "file:///" not in text
+
+
 def test_update_tau_uses_uv_tool_for_uv_owned_tool_environment(tmp_path: Path) -> None:
     (tmp_path / "uv-receipt.toml").touch()
     calls: list[tuple[str, ...]] = []

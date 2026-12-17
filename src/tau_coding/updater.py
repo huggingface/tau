@@ -41,6 +41,37 @@ class UpdateResult:
         return self.command is not None
 
 
+def migration_instructions() -> str:
+    """Describe a manual migration, never replacing the executable in use."""
+    prefix = Path(sys.prefix)
+    intro = (
+        "Tau moved from tau-ai to tau on PyPI. This is the final tau-ai release.\n"
+        "No changes were made. Your settings and sessions are preserved."
+    )
+    guide = "https://twotimespi.dev/quickstart/#moving-from-tau-ai"
+    if (prefix / "conda-meta").is_dir():
+        steps = "Keep using Conda or Pixi to manage Tau. The conda-forge name is still tau-ai."
+    elif _distribution_file("direct_url.json") is not None:
+        steps = "For a local, editable or direct-URL install, update from the original source."
+    else:
+        method = detect_install_method(prefix, installer=_installed_installer())
+        if method is None:
+            steps = "Could not identify the installer. Check the original installation method."
+        else:
+            manager = {
+                "uv-tool": "uv tool",
+                "pipx": "pipx",
+                "uv-pip": "uv pip",
+                "pip": "python -m pip",
+            }[method]
+            steps = (
+                "Close Tau and run these commands in order in the same environment.\n"
+                "Both packages provide the tau command, so remove tau-ai first.\n\n"
+                f"{manager} uninstall tau-ai\n{manager} install tau\ntau --version"
+            )
+    return f"{intro}\n\n{steps}\n\nMigration guide: {guide}"
+
+
 def update_tau(
     *,
     runner: CommandRunner = run,

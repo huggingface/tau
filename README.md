@@ -1,3 +1,9 @@
+> **The PyPI package `tau-ai` is deprecated.** Version 0.4.15 still works but
+> is the final release under this name. Install [`tau` 0.5.0 or later](https://pypi.org/project/tau/)
+> for future updates. Already using `tau-ai` from PyPI?
+> [Remove it with your original installer](https://twotimespi.dev/quickstart/#moving-from-tau-ai)
+> before installing `tau`.
+
 <p align="center">
   <img src="docs/assets/tau-header.svg" alt="Tau — a Python coding-agent harness inspired by Pi" width="100%" />
 </p>
@@ -13,7 +19,7 @@
   ·
   <a href="https://twotimespi.dev/internals/architecture/">Architecture</a>
   ·
-  <a href="https://pypi.org/project/tau-ai/">PyPI</a>
+  <a href="https://pypi.org/project/tau/">PyPI</a>
   ·
   <a href="https://github.com/huggingface/tau/issues/1">Roadmap</a>
 </p>
@@ -58,8 +64,9 @@ or rendering. Frontends consume events.
 
 ## Install
 
-Tau is published on PyPI as `tau-ai` and installs a `tau` command.
-It requires Python 3.12 or newer. The recommended installers use
+### Fresh install
+
+Tau requires Python 3.12 or newer. The recommended installers use
 [`uv`](https://docs.astral.sh/uv/) and install it first when necessary.
 
 macOS and Linux:
@@ -82,11 +89,11 @@ or [PowerShell installer](https://twotimespi.dev/install.ps1) before running it.
 Already have a package manager? Install Tau directly:
 
 ```bash
-uv tool install tau-ai
+uv tool install "tau>=0.5.0"
 # or
-pipx install tau-ai
+pipx install "tau>=0.5.0"
 # or
-python -m pip install tau-ai
+python -m pip install "tau>=0.5.0"
 ```
 
 Then check it worked:
@@ -95,19 +102,37 @@ Then check it worked:
 tau --version
 ```
 
-Tau is also available on [conda-forge](https://conda-forge.org), and can be installed using [pixi](https://pixi.prefix.dev/latest/#installation):
+The name on [conda-forge](https://conda-forge.org) is **still `tau-ai`**.
+Conda and [Pixi](https://pixi.prefix.dev/latest/#installation) users don't need
+to migrate:
 
 ```bash
 pixi global install tau-ai
 ```
 
-Upgrade a normal installation with:
+### Moving from tau-ai on PyPI
 
-```bash
-tau update
-```
+In 0.4.15, `tau update` prints migration instructions for your installer. It
+never runs an upgrade or changes packages. `tau update --models` still
+refreshes only the model catalog.
 
-For local development:
+Both packages install Python modules to the same paths and provide the `tau`
+command. **Uninstall `tau-ai` first** rather than installing both or using
+`--force`. Use your original installer and environment. If you used the
+website installer, follow the uv tool row.
+
+| Installer | 1. Remove the old package | 2. Install the new package |
+| --- | --- | --- |
+| uv tool | `uv tool uninstall tau-ai` | `uv tool install "tau>=0.5.0"` |
+| pipx | `pipx uninstall tau-ai` | `pipx install "tau>=0.5.0"` |
+| pip | `python -m pip uninstall tau-ai` | `python -m pip install "tau>=0.5.0"` |
+| uv pip | `uv pip uninstall tau-ai` | `uv pip install "tau>=0.5.0"` |
+
+Run `tau --version` to confirm 0.5.0 or later. Keep using the `tau` command
+and the same Python imports (`tau_ai`, `tau_agent`, `tau_coding`). Your
+settings, extensions, and sessions stay in `~/.tau` (or `TAU_HOME`).
+
+### Local development
 
 ```bash
 git clone https://github.com/huggingface/tau.git
