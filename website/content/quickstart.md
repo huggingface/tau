@@ -9,6 +9,9 @@ minutes.
 
 ## 1. Install Tau
 
+Already have `tau-ai`? Follow the [migration steps](#moving-from-tau-ai) before
+running the installer. Both packages provide the `tau` command.
+
 Tau is a Python tool requiring Python 3.12 or newer. Its installer uses
 [`uv`](https://docs.astral.sh/uv/) to create an isolated environment and installs
 `uv` first when it is not already available.
@@ -44,8 +47,8 @@ tau --version
 
 Starting with 0.5.0, the PyPI package is `tau`. `tau update` does not switch
 package names. Check that [PyPI lists Tau 0.5.0 or later](https://pypi.org/project/tau/)
-before removing your old install. Both packages provide the same command and
-Python modules, so remove `tau-ai` before installing `tau`. Use the same manager
+before removing your old install. If `uv` reports that the `tau` executable
+already exists, don't use `--force`. Remove `tau-ai` first with the same manager
 and environment as the original installation:
 
 | Installer | Remove the old package | Install the new package |
