@@ -35,6 +35,7 @@ from tau_ai.events import (
     ToolCallEndEvent,
     ToolCallStartEvent,
 )
+from tau_ai.provider_errors import provider_error_message_from_details
 
 
 def _snapshot(message: AssistantMessage) -> AssistantMessage:
@@ -215,7 +216,11 @@ async def canonicalize_provider_stream(
             error = partial.model_copy(deep=True)
             error.response_provider = event.response_provider or partial.response_provider
             error.stop_reason = "error"
-            error.error_message = event.message
+            error.error_message = (
+                event.message.strip()
+                or provider_error_message_from_details(event.data)
+                or "Provider request failed without an error message"
+            )
             error.diagnostics = [
                 AssistantMessageDiagnostic(type="provider_error", details=event.data)
             ]

@@ -124,13 +124,11 @@ website/content/
 
 ## Release process
 
-Tau is published to PyPI as `tau-ai`. Publishing is a production release action,
-not a side effect of every commit merged to `main`.
-
-To prepare a release, intentionally bump `[project].version` in `pyproject.toml`
-and merge that change through a pull request. The PyPI workflow publishes only
-when it detects that version change, or when a maintainer uses an explicit
-release trigger such as a published GitHub Release or manual workflow dispatch.
+Tau is published to PyPI as `tau`. Prepare a release by bumping
+`[project].version` in `pyproject.toml`, running `uv lock`, and adding an entry
+to `src/tau_coding/data/release-notes/releases.json` in a pull request.
+Only publishing a GitHub Release triggers the PyPI workflow. Merging the PR
+does not upload a package.
 See [dev-notes/release-process.md](dev-notes/release-process.md) for the full
 process.
 

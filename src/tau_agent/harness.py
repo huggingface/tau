@@ -148,7 +148,6 @@ class AgentHarness:
 
     def prompt_message(self, message: AgentMessage) -> AsyncIterator[AgentEvent]:
         self._ensure_not_running()
-        self._running = True
         return self._run(prompts=(message,))
 
     def prompt(self, content: str) -> AsyncIterator[AgentEvent]:
@@ -156,7 +155,6 @@ class AgentHarness:
 
     def continue_(self) -> AsyncIterator[AgentEvent]:
         self._ensure_not_running()
-        self._running = True
         return self._run()
 
     async def _run(
@@ -164,7 +162,11 @@ class AgentHarness:
         *,
         prompts: Sequence[AgentMessage] = (),
     ) -> AsyncIterator[AgentEvent]:
+        # An unstarted async generator never enters its finally block. Reserve
+        # the run on first iteration, rechecking streams prepared while idle.
+        self._ensure_not_running()
         signal = SimpleCancellationToken()
+        self._running = True
         self._current_signal = signal
         try:
             # Repair dangling tool calls here, not in prompt()/continue_(),

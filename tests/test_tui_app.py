@@ -6,6 +6,7 @@ import weakref
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from datetime import datetime
+from importlib.metadata import version
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -281,6 +282,7 @@ class FakeSession:
         self.context_files = (
             ProjectContextFile(path=str(self.cwd / "AGENTS.md"), content="Follow rules."),
         )
+        self.cli_append_system_prompt_paths: tuple[Path, ...] = ()
         self.system_prompt_files: tuple[Path, ...] = ()
         self.context_token_estimate = 12034
         self.has_provider_context_usage = True
@@ -341,6 +343,8 @@ class FakeSession:
                 handled=True,
                 message="Session info",
             )
+        if text == "/extensions":
+            return CommandResult(handled=True, extensions_picker_requested=True)
         if text == "/reload":
             self.reload_count += 1
             self.skills = (
@@ -827,6 +831,7 @@ def test_session_sidebar_limits_context_files_to_five() -> None:
         ProjectContextFile(path=str(session.cwd / f"context-{index}.md"), content="Rules")
         for index in range(1, 8)
     )
+    session.cli_append_system_prompt_paths = (session.cwd / "append.md",)
     console = Console(record=True, width=80)
 
     console.print(render_session_sidebar(session))
@@ -836,7 +841,21 @@ def test_session_sidebar_limits_context_files_to_five() -> None:
         assert f"• context-{index}.md" in output
     assert "context-6.md" not in output
     assert "context-7.md" not in output
+    assert "• append.md" in output
     assert "...(2 more)" in output
+
+
+def test_session_sidebar_lists_cli_append_prompt_files_with_context() -> None:
+    session = FakeSession()
+    session.cli_append_system_prompt_paths = (session.cwd / "extra-guidance.md",)
+    console = Console(record=True, width=80)
+
+    console.print(render_session_sidebar(session))
+
+    output = console.export_text()
+    assert "context" in output
+    assert "• AGENTS.md" in output
+    assert "• extra-guidance.md" in output
 
 
 def test_session_sidebar_lists_active_system_prompt_files() -> None:
@@ -979,7 +998,7 @@ def test_session_sidebar_brand_includes_current_version() -> None:
 
     console.print(_sidebar_brand(theme=TAU_DARK_THEME))
 
-    assert "τ = 2π  0.4.13" in console.export_text()
+    assert f"τ = 2π  {version('tau')}" in console.export_text()
 
 
 def test_session_sidebar_uses_prominent_title_and_accented_section_headers() -> None:
@@ -1789,6 +1808,22 @@ async def test_textual_markdown_widget_uses_theme_link_style() -> None:
     assert block.styles.link_style_hover.underline is True
     assert [(span.start, span.end) for span in link_spans] == [(5, 9)]
     assert block.content.plain[5:9] == "docs"
+
+
+@pytest.mark.anyio
+async def test_transcript_renders_local_file_uris_as_absolute_links() -> None:
+    source = "[doc](file:///tmp/a%20b.md#L2) `[code](file:///tmp/a)` [remote](file://host/a)"
+    app = TauTuiApp(FakeSession([AssistantMessage(content=source)]))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        content = app.query_one(TauMarkdownBlock).content
+
+    assert content.plain == "doc [code](file:///tmp/a) [remote](file://host/a)"
+    assert [
+        span.style.meta["@click"]
+        for span in content.spans
+        if isinstance(span.style, TextualStyle) and "@click" in span.style.meta
+    ] == ["link('/tmp/a%20b.md#L2')"]
 
 
 @pytest.mark.anyio
@@ -4509,6 +4544,28 @@ async def test_tui_sidebar_context_file_opens_in_main_editor_and_saves(tmp_path:
         await pilot.pause()
         assert app.query_one("#transcript", TranscriptView).display
         assert app.query_one("#prompt", PromptInput).has_focus
+
+
+@pytest.mark.anyio
+async def test_tui_sidebar_append_prompt_file_opens_in_main_editor(tmp_path: Path) -> None:
+    append_path = tmp_path / "extra-guidance.md"
+    append_path.write_text("Extra guidance.\n", encoding="utf-8")
+    session = FakeSession()
+    session.cwd = tmp_path
+    session.context_files = ()
+    session.cli_append_system_prompt_paths = (append_path,)
+    app = TauTuiApp(session)
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.click("#sidebar-context-content .sidebar-file-item")
+        await pilot.pause()
+
+        editor = app.query_one("#sidebar-file-editor", SidebarFileEditor)
+        assert editor.path == append_path
+        assert editor.kind == "Context"
+        assert editor.query_one("#sidebar-file-editor-input", TextArea).text == (
+            "Extra guidance.\n"
+        )
 
 
 @pytest.mark.anyio
@@ -11774,6 +11831,59 @@ async def test_tui_resume_refreshes_context_after_session_swap() -> None:
 
 
 @pytest.mark.anyio
+async def test_tui_resume_updates_cwd_before_restoring_relative_skill_read(
+    tmp_path: Path,
+) -> None:
+    source_cwd = tmp_path / "source"
+    destination_cwd = tmp_path / "destination"
+    source_cwd.mkdir()
+    destination_cwd.mkdir()
+    skill_path = destination_cwd / ".agents" / "skills" / "review" / "SKILL.md"
+
+    class CrossProjectSession(FakeSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cwd = source_cwd
+            self.skills = ()
+
+        async def resume(self, session_id: str) -> str:
+            self.cwd = destination_cwd
+            self.skills = (Skill(name="review", path=skill_path, content="# Review"),)
+            self.messages = (
+                AssistantMessage(
+                    content=assistant_content(
+                        "Reading skill.",
+                        [
+                            ToolCall(
+                                id="call-1",
+                                name="read",
+                                arguments={"path": ".agents/skills/review/SKILL.md"},
+                            )
+                        ],
+                    )
+                ),
+                ToolResultMessage(
+                    tool_call_id="call-1",
+                    tool_name="read",
+                    content=[TextContent(text="# Review")],
+                ),
+            )
+            return f"Resumed session: {session_id}"
+
+    app = TauTuiApp(CrossProjectSession())
+    app._refresh = lambda: None  # type: ignore[method-assign]
+    app._notify = lambda *args, **kwargs: None  # type: ignore[method-assign]
+
+    await app._resume_session("destination-session")
+
+    assert app.state.cwd == destination_cwd
+    assert [(item.role, item.text) for item in app.state.items] == [
+        ("assistant", "Reading skill."),
+        ("skill", "Loading skill: review"),
+    ]
+
+
+@pytest.mark.anyio
 async def test_tui_app_shows_startup_update_notice_first_in_bright_yellow() -> None:
     session = FakeSession(messages=[UserMessage(content="Earlier prompt")])
     app = TauTuiApp(
@@ -13578,3 +13688,65 @@ async def test_tui_login_provider_search_autofocus() -> None:
 
         search = app.screen.query_one("#login-provider-search", Input)
         assert search.has_focus, "Search input failed to automatically gain focus on screen mount."
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_picker_turns_a_built_in_off_and_reports_it() -> None:
+    from tau_coding.extensions.loader import ExtensionStatus
+    from tau_coding.reload import CodingReloadSummary, ReloadCategorySummary
+    from tau_coding.tui.app import ExtensionsPickerScreen
+
+    unchanged = ReloadCategorySummary(before=0, after=0, changed=False)
+    applied: list[dict[str, bool]] = []
+    session = FakeSession()
+    session.extension_statuses = (  # type: ignore[attr-defined]
+        ExtensionStatus("subagents", "built-in", None, "on"),
+        ExtensionStatus("demo", "user", Path("/home/.tau/extensions/demo.py"), "on"),
+    )
+
+    async def set_extensions_enabled(changes: dict[str, bool]) -> CodingReloadSummary:
+        applied.append(dict(changes))
+        return CodingReloadSummary(
+            skills=unchanged,
+            prompt_templates=unchanged,
+            context_files=unchanged,
+            extensions=ReloadCategorySummary(before=2, after=1, changed=True),
+            diagnostics=unchanged,
+            system_prompt_rebuilt=True,
+        )
+
+    session.set_extensions_enabled = set_extensions_enabled  # type: ignore[attr-defined]
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        app.query_one("#prompt", PromptInput).text = "/extensions"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        picker = app.screen
+        assert isinstance(picker, ExtensionsPickerScreen)
+        rows = [
+            [label.render().plain for label in item.query(Label)] for item in picker.query(ListItem)
+        ]
+        assert rows == [["● subagents", "built-in", "on"], ["● demo", "user", "on"]]
+
+        await pilot.press("enter")
+        await pilot.pause()
+        rows = [
+            [label.render().plain for label in item.query(Label)] for item in picker.query(ListItem)
+        ]
+        assert rows[0] == ["○ subagents", "built-in", "off after reload"]
+
+        await pilot.press("down", "space")
+        await pilot.pause()
+        rows = [
+            [label.render().plain for label in item.query(Label)] for item in picker.query(ListItem)
+        ]
+        assert rows[1] == ["○ demo", "user", "off after reload"]
+
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.pause()
+
+        assert applied == [{"subagents": False, "demo": False}]
+        assert any("Extension subagents turned off." in item.text for item in app.state.items)

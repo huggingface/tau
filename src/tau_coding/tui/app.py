@@ -99,6 +99,8 @@ from tau_coding.extensions.api import (
     SlotWidgetContent,
     SlotWidgetFactory,
 )
+from tau_coding.extensions.loader import ExtensionStatus
+from tau_coding.extensions.settings import disabled_from_environment, enabled_from_environment
 from tau_coding.oauth import login_openai_codex
 from tau_coding.oauth_registry import get_oauth_provider, oauth_provider_ids
 from tau_coding.oauth_types import (
@@ -2303,6 +2305,134 @@ class SkillPickerScreen(ModalScreen[SkillPickerResult | None]):
         self.query_one("#skill-picker-help", Static).update(help_text)
 
 
+_EXTENSION_MARKS = {"on": "●", "off": "○", "failed": "✗"}
+
+
+class ExtensionsPickerScreen(ModalScreen[dict[str, bool] | None]):
+    """Every extension, built-ins included, with a toggle for each.
+
+    Toggles are kept until the screen closes; Escape then returns the changes
+    (name → on) for the app to save and apply with one reload.
+    """
+
+    BINDINGS: ClassVar[list[BindingEntry]] = [
+        Binding("escape", "close", "Close", priority=True),
+        Binding("up", "cursor_up", "Up", show=False, priority=True),
+        Binding("down", "cursor_down", "Down", show=False, priority=True),
+        Binding("enter", "toggle_extension", "Toggle", show=False, priority=True),
+        Binding("space", "toggle_extension", "Toggle", show=False, priority=True),
+    ]
+
+    def __init__(
+        self,
+        statuses: Sequence[ExtensionStatus],
+        *,
+        flag_disabled: frozenset[str] = frozenset(),
+        flag_enabled: frozenset[str] = frozenset(),
+    ) -> None:
+        super().__init__()
+        self.statuses = tuple(statuses)
+        self.flag_disabled = flag_disabled
+        self.flag_enabled = flag_enabled
+        # Desired on/off per name, starting from what is loaded now: a failed
+        # extension is still turned on, so it starts on. A name only an `-e`
+        # path provides always loads, so it has no toggle. Rows sharing a name
+        # (user and project copies) toggle together.
+        self._initial: dict[str, bool] = {}
+        for status in self.statuses:
+            if status.source != "explicit":
+                self._initial.setdefault(status.name, status.state != "off")
+        self._wanted = dict(self._initial)
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="extensions-picker"):
+            yield Static("Extensions", id="extensions-picker-title")
+            # Rows are built once, with the list, so the cursor starts on the
+            # first one; a toggle only relabels its row.
+            yield ListView(
+                *(self._row(status) for status in self.statuses),
+                id="extensions-picker-list",
+                initial_index=0 if self.statuses else None,
+            )
+            yield Static(
+                "Enter toggles - Escape applies and closes"
+                if self.statuses
+                else "No extensions - Escape closes",
+                id="extensions-picker-help",
+            )
+
+    def on_mount(self) -> None:
+        self.query_one("#extensions-picker-list", ListView).focus()
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        event.stop()
+        self.action_toggle_extension()
+
+    def action_cursor_up(self) -> None:
+        self.query_one("#extensions-picker-list", ListView).action_cursor_up()
+
+    def action_cursor_down(self) -> None:
+        self.query_one("#extensions-picker-list", ListView).action_cursor_down()
+
+    def action_toggle_extension(self) -> None:
+        rows = self.query_one("#extensions-picker-list", ListView)
+        index = rows.index
+        if index is None or not self.statuses:
+            return
+        name = self.statuses[index].name
+        if name not in self._wanted:
+            self.notify(f"{name} is loaded with -e, which always loads.", severity="warning")
+            return
+        self._wanted[name] = not self._wanted[name]
+        for row, status in zip(rows.children, self.statuses, strict=True):
+            if status.name == name:
+                name_label, _, state_label = row.query(Label)
+                name_label.update(self._name_text(status))
+                state_label.update(self._state_text(status))
+
+    def action_close(self) -> None:
+        changes = {
+            name: wanted for name, wanted in self._wanted.items() if wanted != self._initial[name]
+        }
+        self.dismiss(changes or None)
+
+    def _name_text(self, status: ExtensionStatus) -> str:
+        if status.source == "explicit" or status.name not in self._wanted:
+            return f"{_EXTENSION_MARKS[status.state]} {status.name}"
+        wanted = self._wanted[status.name]
+        if status.state == "failed" and wanted == self._initial[status.name]:
+            mark = _EXTENSION_MARKS["failed"]
+        else:
+            mark = _EXTENSION_MARKS["on" if wanted else "off"]
+        return f"{mark} {status.name}"
+
+    def _state_text(self, status: ExtensionStatus) -> str:
+        if status.source == "explicit" or status.name not in self._wanted:
+            return "always on (-e)" if status.state == "on" else status.state
+        wanted = self._wanted[status.name]
+        if wanted != self._initial[status.name]:
+            if not wanted and status.name in self.flag_enabled:
+                return "off from next run"
+            if wanted and status.name in self.flag_disabled:
+                return "on from next run"
+            return "on after reload" if wanted else "off after reload"
+        if status.state == "off" and status.name in self.flag_disabled:
+            return "off for this run"
+        if status.state != "off" and status.name in self.flag_enabled:
+            return "on for this run"
+        return status.state
+
+    def _row(self, status: ExtensionStatus) -> ListItem:
+        return ListItem(
+            Horizontal(
+                Label(self._name_text(status), classes="extensions-picker-name", markup=False),
+                Label(status.source, classes="extensions-picker-source", markup=False),
+                Label(self._state_text(status), classes="extensions-picker-state", markup=False),
+                classes="extensions-picker-row",
+            )
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class TreePickerResult:
     """Tree-picker branch selection."""
@@ -4053,6 +4183,7 @@ class TauTuiApp(App[None]):
     PromptTemplatePickerScreen,
     PromptTemplateEditorScreen,
     SkillPickerScreen,
+    ExtensionsPickerScreen,
     TreePickerScreen,
     ToolsReferenceScreen,
     CommandOutputScreen {
@@ -4063,6 +4194,7 @@ class TauTuiApp(App[None]):
     #prompt-template-picker,
     #prompt-template-editor,
     #skill-picker,
+    #extensions-picker,
     #tree-picker,
     #tools-reference {
         width: 76;
@@ -4078,6 +4210,7 @@ class TauTuiApp(App[None]):
     #prompt-template-picker-title,
     #prompt-template-editor-title,
     #skill-picker-title,
+    #extensions-picker-title,
     #tree-picker-title,
     #tools-reference-title {
         height: 1;
@@ -4123,6 +4256,7 @@ class TauTuiApp(App[None]):
     #session-picker-list,
     #prompt-template-picker-list,
     #skill-picker-list,
+    #extensions-picker-list,
     #tree-picker-list,
     #tools-reference-list {
         height: auto;
@@ -4175,10 +4309,31 @@ class TauTuiApp(App[None]):
         color: $tau-highlight-text;
     }
 
+    #extensions-picker-list .extensions-picker-row {
+        height: 1;
+    }
+
+    #extensions-picker-list .extensions-picker-name {
+        width: 45%;
+        text-style: bold;
+    }
+
+    #extensions-picker-list .extensions-picker-source,
+    #extensions-picker-list .extensions-picker-state {
+        width: 1fr;
+        color: $tau-muted-text;
+    }
+
+    #extensions-picker-list ListItem.-highlight .extensions-picker-source,
+    #extensions-picker-list ListItem.-highlight .extensions-picker-state {
+        color: $tau-highlight-text;
+    }
+
     #session-picker-help,
     #prompt-template-picker-help,
     #prompt-template-editor-help,
     #skill-picker-help,
+    #extensions-picker-help,
     #tree-picker-help,
     #tools-reference-help {
         height: 1;
@@ -5240,6 +5395,8 @@ class TauTuiApp(App[None]):
                 )
             if command.tools_picker_requested:
                 self._open_tools_reference()
+            if command.extensions_picker_requested:
+                self._open_extensions_picker()
             if command.skills_picker_requested:
                 self._open_skills_picker()
             if command.theme_picker_requested:
@@ -5256,7 +5413,7 @@ class TauTuiApp(App[None]):
                 await self._set_thinking_level(command.thinking_level)
             if command.theme is not None:
                 self._set_tui_theme(command.theme)
-            self.state.set_skills(self.session.skills)
+            self._sync_state_session_context()
             if command.message:
                 if _command_message_uses_notification(text, command.message):
                     self._notify(command.message)
@@ -5299,8 +5456,14 @@ class TauTuiApp(App[None]):
             return
         self._prompt_history = (*self._prompt_history, text)
 
+    def _sync_state_session_context(self) -> None:
+        """Update display context that may change with the active session."""
+        self.state.set_skills(self.session.skills)
+        self.state.cwd = Path(self.session.cwd)
+
     def _load_session_messages_from_session(self) -> None:
         """Load visible session messages and reseed prompt history from them."""
+        self._sync_state_session_context()
         self.state.load_messages(self.session.messages)
         self._prompt_history = tuple(
             message.text
@@ -5377,7 +5540,6 @@ class TauTuiApp(App[None]):
                 self._compaction_worker = None
                 self._refresh_chrome_if_mounted()
         self.state.clear()
-        self.state.set_skills(self.session.skills)
         self._load_session_messages_from_session()
         self._notify(compact_message)
         self._refresh()
@@ -6601,7 +6763,6 @@ class TauTuiApp(App[None]):
         self._compaction_worker = None
         self._compacting = False
         self.state.clear()
-        self.state.set_skills(self.session.skills)
         self._load_session_messages_from_session()
         self._refresh()
         if notify:
@@ -6638,6 +6799,9 @@ class TauTuiApp(App[None]):
             return
         if isinstance(self.screen, ToolsReferenceScreen):
             self.screen.action_open_selected()
+            return
+        if isinstance(self.screen, ExtensionsPickerScreen):
+            self.screen.action_toggle_extension()
             return
         if isinstance(
             self.screen,
@@ -6692,6 +6856,7 @@ class TauTuiApp(App[None]):
             | ThemePickerScreen
             | ModelPickerScreen
             | ToolsReferenceScreen
+            | ExtensionsPickerScreen
             | ExtensionSelectScreen
             | ExtensionConfirmScreen
             | LocalBackendPickerScreen
@@ -6731,6 +6896,7 @@ class TauTuiApp(App[None]):
             | ThemePickerScreen
             | ModelPickerScreen
             | ToolsReferenceScreen
+            | ExtensionsPickerScreen
             | ExtensionSelectScreen
             | ExtensionConfirmScreen
             | LocalBackendPickerScreen
@@ -6919,11 +7085,60 @@ class TauTuiApp(App[None]):
                 severity="error",
             )
         else:
-            self.state.set_skills(self.session.skills)
+            self._sync_state_session_context()
             self._completion_state = self._build_completion_state("")
             self._refresh()
             self._notify(f"Saved /{template.name} and reloaded resources.")
         self._open_prompt_template_picker()
+
+    def _open_extensions_picker(self) -> None:
+        """Open the extension list, built-ins included, to turn them on or off."""
+        statuses = tuple(getattr(self.session, "extension_statuses", ()))
+        self.push_screen(
+            ExtensionsPickerScreen(
+                statuses,
+                flag_disabled=disabled_from_environment(os.environ),
+                flag_enabled=enabled_from_environment(os.environ),
+            ),
+            callback=self._handle_extensions_picker_result,
+        )
+
+    async def _handle_extensions_picker_result(self, changes: dict[str, bool] | None) -> None:
+        # Awaited here, like /reload, rather than in a worker, so no prompt or
+        # second change can start while the extensions are being replaced.
+        if changes:
+            await self._apply_extension_changes(changes)
+
+    async def _apply_extension_changes(self, changes: dict[str, bool]) -> None:
+        try:
+            summary = await self.session.set_extensions_enabled(changes)
+        except Exception as exc:  # noqa: BLE001 - surface every failure, never exit the TUI
+            self._notify(f"Could not change extensions: {exc}", severity="error")
+            return
+        self._reload_session_themes()
+        lines = [
+            f"Extension {name} turned {'on' if enabled else 'off'}."
+            for name, enabled in sorted(changes.items())
+        ]
+        still_off = sorted(
+            name
+            for name, enabled in changes.items()
+            if enabled and name in disabled_from_environment(os.environ)
+        )
+        if still_off:
+            lines.append(
+                f"{', '.join(still_off)} stays off until the next run (--disable-extension)."
+            )
+        still_on = sorted(
+            name
+            for name, enabled in changes.items()
+            if not enabled and name in enabled_from_environment(os.environ)
+        )
+        if still_on:
+            lines.append(f"{', '.join(still_on)} stays on until the next run (--enable-extension).")
+        lines.append(format_reload_summary(summary))
+        self.state.add_item("status", "\n".join(lines))
+        self._refresh()
 
     def _open_skills_picker(self) -> None:
         """Open loaded-skill discovery."""
@@ -7084,7 +7299,6 @@ class TauTuiApp(App[None]):
             resume_message = await self.session.resume(session_id)
             self._reload_session_themes()
             self.state.clear()
-            self.state.set_skills(self.session.skills)
             self._load_session_messages_from_session()
             current_cwd = Path(self.session.cwd).resolve()
             if current_cwd != previous_cwd:
@@ -7169,7 +7383,6 @@ class TauTuiApp(App[None]):
             if isawaitable(result):
                 result = await result
             self.state.clear()
-            self.state.set_skills(self.session.skills)
             self._load_session_messages_from_session()
             if isinstance(result, SessionTreeBranchResult):
                 if result.input_prefill is not None:
@@ -7194,7 +7407,6 @@ class TauTuiApp(App[None]):
             await new_session()
             self._reload_session_themes()
             self.state.clear()
-            self.state.set_skills(self.session.skills)
             self._load_session_messages_from_session()
         except Exception as exc:  # noqa: BLE001 - surface command failures in the TUI
             self._notify(f"Error: {exc}", severity="error")
@@ -9005,6 +9217,7 @@ async def run_tui_app(
     extension_paths: tuple[Path, ...] = (),
     extensions_enabled: bool = True,
     project_extensions_enabled: bool = False,
+    append_system_prompt_paths: tuple[Path, ...] = (),
     custom_system_prompt: str | None = None,
     append_system_prompt: str | None = None,
     trust_override: TrustOverride | None = None,
@@ -9153,6 +9366,7 @@ async def run_tui_app(
                 extension_paths=extension_paths,
                 extensions_enabled=extensions_enabled,
                 project_extensions_enabled=project_extensions_enabled,
+                cli_append_system_prompt_paths=append_system_prompt_paths,
                 custom_system_prompt=custom_system_prompt,
                 append_system_prompt=append_system_prompt,
                 thinking_level_override=thinking_level_override,

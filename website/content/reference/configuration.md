@@ -51,7 +51,7 @@ launching `tau`.
 ├── codex-models-store.json # account-scoped Codex model snapshot
 ├── credentials.json    # saved API keys / OAuth tokens (0600, atomic writes)
 ├── state/extensions/    # built-in integration state, including llama.cpp
-├── settings.json       # general settings (trust default, shell prefix)
+├── settings.json       # general settings (trust default, shell prefix, disabled extensions)
 ├── trust.json          # versioned project-input trust decisions
 ├── tui.json            # TUI theme, keybindings, and layout
 ├── sessions/           # saved sessions, per project
@@ -69,11 +69,30 @@ launching `tau`.
 Tau also reads user-level `.agents` resources: `~/.agents/skills/`,
 `~/.agents/prompts/`, `~/.agents/AGENTS.md`.
 
+`settings.json` may also contain a `subagents` object, `{"enabled": true,
+"maxDepth": 2, "maxConcurrent": 4}`, for the built-in
+[subagents](/guides/subagents/). The `--no-subagents` and `--subagents-depth`
+flags and the `TAU_SUBAGENTS` / `TAU_SUBAGENTS_MAX_DEPTH` environment variables
+override it.
+
 `settings.json` may contain `"defaultProjectTrust": "ask" | "always" |
 "never"`. It is user-global only; a project cannot choose its own trust
 policy. The default is `ask`. Interactive `ask` opens the trust modal; headless
 `ask` safely declines. `trust.json` is managed atomically by Tau; do not add
 relative paths or unknown fields. See [Project trust](/guides/project-trust/).
+
+`settings.json` may also list extensions to leave off, built-ins included:
+
+```json
+{ "extensions": { "disabled": ["llama.cpp", "my-extension"] } }
+```
+
+`/extensions` in the TUI edits this list and reloads. Names match built-in,
+user and trusted project extensions; one passed with `-e` always loads.
+`--disable-extension NAME` (or `TAU_DISABLED_EXTENSIONS=a,b`) adds names for one
+run without changing the file, and `--enable-extension NAME` (or
+`TAU_ENABLED_EXTENSIONS=a,b`) takes names off it for one run. When both name an
+extension, it stays off.
 
 Startup update checks cache their latest PyPI result in
 `~/.tau/cache/update-check.json` and refresh at most once per day. A failed
@@ -343,7 +362,12 @@ Provider preferences live in `~/.tau/providers.json`:
   otherwise successful HTTP 200 response. Anthropic retries `api_error`,
   `overloaded_error`, and `rate_limit_error`; OpenAI Codex retries transient
   events such as `server_is_overloaded`. In-stream errors remain terminal after
-  partial content to prevent duplicate output or tool calls. Existing session
+  partial content to prevent duplicate output or tool calls. When the retries
+  run out, the final error names what the last attempt saw: the exception type
+  and text (for example `ReadTimeout`), the HTTP status and provider message, or
+  the stream error code and message, plus the attempt count. The same text
+  appears in the TUI, RPC events, the session file, and
+  `~/.tau/logs/agent-calls.jsonl`. Existing session
   records that contain a Hugging Face route but predate route-mode metadata are
   treated as fixed, preventing an upgrade from overriding a potentially explicit
   user selection.

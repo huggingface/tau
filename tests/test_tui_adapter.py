@@ -780,6 +780,62 @@ def test_tui_adapter_renders_skill_file_reads_with_skill_style() -> None:
     ]
 
 
+def test_relative_skill_reads_resolve_from_session_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch_cwd = tmp_path / "launch"
+    session_cwd = tmp_path / "project"
+    launch_cwd.mkdir()
+    session_cwd.mkdir()
+    monkeypatch.chdir(launch_cwd)
+    skills = tuple(
+        Skill(
+            name=name,
+            path=session_cwd / ".agents" / "skills" / name / "SKILL.md",
+            content=f"# {name}",
+            description=f"{name} skill",
+        )
+        for name in ("review", "release")
+    )
+    state = TuiState(skills=skills, cwd=session_cwd)
+    adapter = TuiEventAdapter(state)
+    paths = {
+        "review": ".agents/skills/review/SKILL.md",
+        "release": ".agents/skills/release/SKILL.md",
+        "unknown": ".agents/skills/unknown/SKILL.md",
+        "support": ".agents/skills/review/examples.md",
+        "notes": "notes.md",
+    }
+    adapter.apply(
+        MessageEndEvent(
+            message=AssistantMessage(
+                content=[
+                    ToolCall(id=name, name="read", arguments={"path": path})
+                    for name, path in paths.items()
+                ]
+            )
+        )
+    )
+    for name, path in paths.items():
+        adapter.apply(
+            ToolExecutionStartEvent(
+                tool_call_id=name,
+                tool_name="read",
+                args={"path": path},
+            )
+        )
+
+    assert [(item.role, item.text) for item in state.items[:2]] == [
+        ("skill", "Loading skill: review"),
+        ("skill", "Loading skill: release"),
+    ]
+    assert len(state.items) == 3
+    for call_id in ("unknown", "support", "notes"):
+        item = state.find_tool_item(call_id)
+        assert item is not None
+        assert item.role == "tool"
+
+
 def test_restoring_many_reads_resolves_each_skill_path_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

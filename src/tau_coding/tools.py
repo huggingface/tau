@@ -711,6 +711,7 @@ def create_bash_tool_definition(
 
         return AgentToolResult(
             content=[TextContent(text=output_text)],
+            is_error=timed_out or cancelled or exit_code != 0,
             details={
                 "command": command,
                 "exit_code": exit_code,

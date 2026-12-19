@@ -12,6 +12,7 @@ from pathlib import Path
 from subprocess import TimeoutExpired, run
 from typing import Any, ClassVar, Literal, Protocol
 
+from markdown_it import MarkdownIt
 from pygments.lexers import get_lexer_by_name
 from pygments.util import ClassNotFound
 from rich.align import Align
@@ -95,6 +96,9 @@ class SessionSummarySource(Protocol):
 
     @property
     def context_files(self) -> Sequence[ProjectContextFile]: ...
+
+    @property
+    def cli_append_system_prompt_paths(self) -> Sequence[Path]: ...
 
     @property
     def system_prompt_files(self) -> Sequence[Path]: ...
@@ -234,7 +238,12 @@ class SessionSidebar(Vertical):
         self.query_one("#sidebar-context-title", Static).styles.color = theme.prompt_text
         _replace_sidebar_file_widgets(
             self.query_one("#sidebar-context-content", Vertical),
-            _context_file_widgets(session.context_files, cwd=session.cwd, theme=theme),
+            _context_file_widgets(
+                session.context_files,
+                append_system_prompt_paths=session.cli_append_system_prompt_paths,
+                cwd=session.cwd,
+                theme=theme,
+            ),
         )
         skills = self.query_one("#sidebar-skills", Collapsible)
         skills.title = _skill_section_title(session, theme=theme)
@@ -336,6 +345,7 @@ def _session_resource_fingerprint(
         ),
         tuple((template.name, template.path) for template in session.prompt_templates),
         tuple(context.path for context in session.context_files),
+        tuple(session.cli_append_system_prompt_paths),
     )
 
 
@@ -401,6 +411,15 @@ class TauMarkdownFence(MarkdownFence):
             if max(0, span.start) < min(text_length, span.end)
         ]
         return Content(content.plain, spans=spans)
+
+
+class _TranscriptMarkdownParser(MarkdownIt):
+    def normalizeLink(self, url: str) -> str:
+        # MarkdownIt rejects file: links. Map only local URIs to absolute paths
+        # before validation, never to protocol-relative //host destinations.
+        if url.startswith("file:///") and not url.startswith("file:////"):
+            url = url.removeprefix("file://")
+        return super().normalizeLink(url)
 
 
 class ThemedMarkdownWidget(TextualMarkdown):
@@ -474,7 +493,9 @@ class ThemedMarkdownWidget(TextualMarkdown):
         classes: str | None = None,
     ) -> None:
         self.tau_link_style = theme.markdown_link
-        super().__init__(markdown, classes=classes)
+        super().__init__(
+            markdown, classes=classes, parser_factory=lambda: _TranscriptMarkdownParser("gfm-like")
+        )
 
 
 # Roles rendered as free-flowing text with no left accent or role background,
@@ -2187,9 +2208,10 @@ def _build_sidebar_content(
         "off" if threshold is None else f"auto at {_compact_token_count(threshold)}",
         style=theme.completion_description,
     )
-    context = _limited_bullet_list(
-        _context_file_labels(session.context_files, cwd=session.cwd),
-        empty="No context files",
+    context = _sidebar_context_list(
+        session.context_files,
+        append_system_prompt_paths=session.cli_append_system_prompt_paths,
+        cwd=session.cwd,
         theme=theme,
     )
     system_prompt_sections: tuple[RenderableType, ...] = ()
@@ -3126,18 +3148,24 @@ def _replace_sidebar_file_widgets(container: Vertical, widgets: Sequence[Widget]
 def _context_file_widgets(
     context_files: Sequence[ProjectContextFile],
     *,
+    append_system_prompt_paths: Sequence[Path],
     cwd: Path,
     theme: TuiTheme,
 ) -> list[Widget]:
+    context_paths = [Path(context_file.path) for context_file in context_files]
+    visible_paths = [
+        *context_paths[:SIDEBAR_BULLET_LIST_LIMIT],
+        *append_system_prompt_paths,
+    ]
     widgets: list[Widget] = [
         SidebarFileItem(
-            _context_file_label(Path(context_file.path), cwd=cwd),
-            path=_absolute_sidebar_path(Path(context_file.path), cwd=cwd),
+            _context_file_label(path, cwd=cwd),
+            path=_absolute_sidebar_path(path, cwd=cwd),
             kind="Context",
         )
-        for context_file in context_files[:SIDEBAR_BULLET_LIST_LIMIT]
+        for path in visible_paths
     ]
-    hidden_count = len(context_files) - len(widgets)
+    hidden_count = max(0, len(context_paths) - SIDEBAR_BULLET_LIST_LIMIT)
     if hidden_count:
         widgets.append(
             Static(
@@ -3316,6 +3344,27 @@ def _resource_origin_label(origin: Path, *, cwd: Path) -> str:
         return f"~/{absolute_origin.relative_to(home).as_posix()}"
     except ValueError:
         return str(absolute_origin)
+
+
+def _sidebar_context_list(
+    context_files: Sequence[ProjectContextFile],
+    *,
+    append_system_prompt_paths: Sequence[Path],
+    cwd: Path,
+    theme: TuiTheme,
+) -> Text:
+    """Render limited project instructions followed by every CLI append file."""
+    context_labels = _context_file_labels(context_files, cwd=cwd)
+    append_labels = [_context_file_label(path, cwd=cwd) for path in append_system_prompt_paths]
+    text = _bullet_list(
+        [*context_labels[:SIDEBAR_BULLET_LIST_LIMIT], *append_labels],
+        empty="No context files",
+        theme=theme,
+    )
+    hidden_count = max(0, len(context_labels) - SIDEBAR_BULLET_LIST_LIMIT)
+    if hidden_count:
+        text.append(f"\n...({hidden_count} more)", style=theme.completion_description)
+    return text
 
 
 def _limited_bullet_list(

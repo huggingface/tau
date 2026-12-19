@@ -127,6 +127,7 @@ def test_registered_commands_are_pi_aligned(tmp_path: Path) -> None:
     assert [command.name for command in commands] == [
         "compact",
         "export",
+        "extensions",
         "hotkeys",
         "learn",
         "local",

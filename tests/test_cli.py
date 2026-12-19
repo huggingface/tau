@@ -178,10 +178,9 @@ def test_prompt_inputs_resolve_files_literals_and_append_order(tmp_path: Path) -
 
     assert cli._resolve_prompt_input(str(base_path), option="--system-prompt") == "File base ü"
     assert cli._resolve_prompt_input("literal base", option="--system-prompt") == "literal base"
-    assert (
-        cli._resolve_append_system_prompts(["first", str(append_path), "third"])
-        == "first\n\nFile append\n\nthird"
-    )
+    append_values = ["first", str(append_path), "third"]
+    assert cli._resolve_append_system_prompts(append_values) == "first\n\nFile append\n\nthird"
+    assert cli._existing_prompt_paths(append_values) == (append_path,)
 
 
 @pytest.mark.parametrize(
@@ -207,7 +206,8 @@ def test_unknown_user_prompt_path_is_forwarded_as_literal(
             raise RuntimeError("Could not determine home directory")
         return original_expanduser(path)
 
-    async def fake_run_openai_tui(*args: object) -> None:
+    async def fake_run_openai_tui(*args: object, **kwargs: object) -> None:
+        del kwargs
         calls.append((args[-2], args[-1]))  # type: ignore[arg-type]
 
     monkeypatch.setattr(Path, "expanduser", fail_for_unknown_user)
@@ -218,6 +218,34 @@ def test_unknown_user_prompt_path_is_forwarded_as_literal(
 
     assert result.exit_code == 0
     assert calls == [(expected_base, expected_append)]
+
+
+def test_tui_receives_only_file_backed_append_prompt_paths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    append_path = tmp_path / "append.md"
+    append_path.write_text("File append", encoding="utf-8")
+    calls: list[tuple[tuple[Path, ...], str | None]] = []
+
+    async def fake_run_openai_tui(*args: object, **kwargs: object) -> None:
+        calls.append((kwargs["append_system_prompt_paths"], args[-1]))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
+    monkeypatch.setattr(cli, "run_openai_tui", fake_run_openai_tui)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "--append-system-prompt",
+            "Literal guidance",
+            "--append-system-prompt",
+            str(append_path),
+            "--new-session",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert calls == [((append_path,), "Literal guidance\n\nFile append")]
 
 
 def test_prompt_input_reports_invalid_utf8_file(
@@ -299,7 +327,8 @@ def test_prompt_input_reports_path_inspection_error(
             raise PermissionError("permission denied")
         return original_exists(path)
 
-    async def fake_run_openai_tui(*args: object) -> None:
+    async def fake_run_openai_tui(*args: object, **kwargs: object) -> None:
+        del args, kwargs
         nonlocal tui_calls
         tui_calls += 1
 
@@ -328,7 +357,8 @@ def test_system_prompt_flags_forward_to_resumed_tui(
 ) -> None:
     calls: list[tuple[str | None, str | None, str | None]] = []
 
-    async def fake_run_openai_tui(*args: object) -> None:
+    async def fake_run_openai_tui(*args: object, **kwargs: object) -> None:
+        del kwargs
         calls.append((args[2], args[-2], args[-1]))  # type: ignore[arg-type]
 
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
@@ -374,16 +404,16 @@ def test_update_command_upgrades_without_startup_check(monkeypatch: pytest.Monke
         cli,
         "update_tau",
         lambda: UpdateResult(
-            command=("uv", "tool", "install", "tau-ai@0.2.4"),
-            stdout="Updated tau-ai",
+            command=("uv", "tool", "install", "tau@0.5.1"),
+            stdout="Updated tau",
         ),
     )
 
     result = CliRunner().invoke(app, ["update"])
 
     assert result.exit_code == 0
-    assert "Updated tau-ai" in result.stdout
-    assert "Tau update completed with: uv tool install tau-ai@0.2.4" in result.stdout
+    assert "Updated tau" in result.stdout
+    assert "Tau update completed with: uv tool install tau@0.5.1" in result.stdout
 
 
 def test_update_models_force_refreshes_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -414,7 +444,7 @@ def test_update_command_reports_windows_handoff_without_claiming_completion(
         cli,
         "update_tau",
         lambda: UpdateResult(
-            command=("uv", "tool", "install", "tau-ai@0.2.4"),
+            command=("uv", "tool", "install", "tau@0.5.1"),
             stdout="Tau update is scheduled and will start after this process exits.",
             deferred=True,
         ),
@@ -521,8 +551,9 @@ def test_cli_without_prompt_invokes_tui_runner(
         initial_prompt: str | None,
         update_notice: object | None = None,
         *extra: object,
+        **kwargs: object,
     ) -> None:
-        del update_notice, extra
+        del update_notice, extra, kwargs
         calls.append(
             (
                 model,
@@ -648,8 +679,9 @@ def test_cli_positional_prompt_invokes_tui_runner(
         initial_prompt: str | None,
         update_notice: object | None = None,
         *extra: object,
+        **kwargs: object,
     ) -> None:
-        del update_notice, extra
+        del update_notice, extra, kwargs
         calls.append(
             (
                 model,
@@ -676,7 +708,7 @@ def test_cli_positional_prompt_invokes_tui_runner(
 async def test_run_openai_tui_combines_release_notes_and_update_notice(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    calls: list[tuple[str | None, tuple[str, ...], str | None, str | None]] = []
+    calls: list[tuple[str | None, tuple[str, ...], tuple[Path, ...], str | None, str | None]] = []
     monkeypatch.setattr(cli, "_require_interactive_terminal", lambda: None)
 
     async def fake_run_tui_app(**kwargs: object) -> None:
@@ -684,6 +716,7 @@ async def test_run_openai_tui_combines_release_notes_and_update_notice(
             (
                 kwargs["startup_update_notice"],
                 kwargs["startup_notices"],
+                kwargs["append_system_prompt_paths"],
                 kwargs["custom_system_prompt"],
                 kwargs["append_system_prompt"],
             )
@@ -711,6 +744,7 @@ async def test_run_openai_tui_combines_release_notes_and_update_notice(
         model=None,
         cwd=tmp_path,
         update_notice=UpdateNotice(current_version="0.1.2", latest_version="0.1.3"),
+        append_system_prompt_paths=(tmp_path / "append.md",),
         custom_system_prompt="Custom base",
         append_system_prompt="Custom append",
     )
@@ -719,6 +753,7 @@ async def test_run_openai_tui_combines_release_notes_and_update_notice(
         (
             "Tau 0.1.3 is available (installed: 0.1.2). Run `tau update` to upgrade.",
             ("Tau updated to 0.1.2\n\n**New**\n- Release note",),
+            (tmp_path / "append.md",),
             "Custom base",
             "Custom append",
         )
@@ -1511,8 +1546,9 @@ def test_default_tui_invokes_tui_runner_with_flags(
         initial_prompt: str | None,
         update_notice: object | None = None,
         *extra: object,
+        **kwargs: object,
     ) -> None:
-        del update_notice, extra
+        del update_notice, extra, kwargs
         calls.append(
             (
                 model,
@@ -2289,3 +2325,96 @@ def test_help_lists_thinking_option() -> None:
     output = re.sub(r"\s+", "", _strip_ansi(result.output))
     assert result.exit_code == 0
     assert "--thinking" in output
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], {}),
+        (["--no-subagents"], {"TAU_SUBAGENTS": "0"}),
+        (["--subagents-depth", "3"], {"TAU_SUBAGENTS_MAX_DEPTH": "3"}),
+    ],
+)
+def test_subagent_flags_reach_the_built_in_through_the_environment(
+    monkeypatch: pytest.MonkeyPatch, flags: list[str], expected: dict[str, str]
+) -> None:
+    import os
+
+    # setenv records the original state, so teardown also undoes the CLI's
+    # own writes; an empty value means "not set" to the extension.
+    monkeypatch.setenv("TAU_SUBAGENTS", "")
+    monkeypatch.setenv("TAU_SUBAGENTS_MAX_DEPTH", "")
+    seen: list[dict[str, str]] = []
+
+    async def fake_run_openai_print_mode(*args: object) -> bool:
+        seen.append(
+            {
+                key: os.environ[key]
+                for key in ("TAU_SUBAGENTS", "TAU_SUBAGENTS_MAX_DEPTH")
+                if os.environ.get(key)
+            }
+        )
+        return True
+
+    monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
+    monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
+
+    result = CliRunner().invoke(app, ["--print", *flags, "hi"])
+
+    assert result.exit_code == 0, result.output
+    assert seen == [expected]
+
+
+def test_subagents_depth_is_bounded() -> None:
+    result = CliRunner().invoke(app, ["--print", "--subagents-depth", "4", "hi"])
+
+    assert result.exit_code != 0
+
+
+def test_disable_extension_flags_reach_every_session_through_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from os import environ
+
+    from tau_coding.extensions.settings import DISABLED_ENV
+
+    monkeypatch.setenv(DISABLED_ENV, "from-parent")
+    seen: list[str | None] = []
+
+    async def fake_run_openai_print_mode(*args: object) -> bool:
+        seen.append(environ.get(DISABLED_ENV))
+        return True
+
+    monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
+    monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
+
+    result = CliRunner().invoke(
+        app,
+        ["--print", "--disable-extension", "subagents", "--disable-extension", "llama.cpp", "hi"],
+    )
+
+    assert result.exit_code == 0
+    assert seen == ["from-parent,llama.cpp,subagents"]
+
+
+def test_enable_extension_flags_reach_every_session_through_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from os import environ
+
+    from tau_coding.extensions.settings import ENABLED_ENV
+
+    monkeypatch.setenv(ENABLED_ENV, "from-parent")
+    seen: list[str | None] = []
+
+    async def fake_run_openai_print_mode(*args: object) -> bool:
+        seen.append(environ.get(ENABLED_ENV))
+        return True
+
+    monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
+    monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
+
+    result = CliRunner().invoke(app, ["--print", "--enable-extension", "subagents", "hi"])
+
+    assert result.exit_code == 0
+    assert seen == ["from-parent,subagents"]

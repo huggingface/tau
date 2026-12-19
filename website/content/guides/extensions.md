@@ -146,6 +146,34 @@ After built-ins, filesystem extensions keep their existing precedence; on name
 conflicts (extension names, tool names, command names) the first registration
 wins. `--no-extensions` disables directory discovery (explicit `-e` paths and
 trusted built-ins still load).
+
+## Turning extensions off
+
+`/extensions` lists every extension with its source (`built-in`, `project`,
+`user` or `explicit`) and state (`on`, `off` or `failed`). **Enter** or
+**Space** toggles one; **Escape** saves the list to `~/.tau/settings.json` and
+reloads, so the change applies at once. It is refused while Tau is working,
+because a reload replaces every extension.
+
+```json
+{ "extensions": { "disabled": ["llama.cpp"] } }
+```
+
+A disabled extension is never imported, and that includes built-ins. A file or
+folder passed with `-e` always loads. For one run, `--disable-extension NAME`
+(repeatable) or `TAU_DISABLED_EXTENSIONS=a,b` adds names without touching the
+file; such a name stays off until the next run even if `/extensions` turns it
+on. `--enable-extension NAME` or `TAU_ENABLED_EXTENSIONS=a,b` does the opposite:
+it loads names the file turns off, so a launcher can keep an extension it needs
+while the TUI leaves it off. If both flags name an extension, it stays off. RPC
+clients use `get_extensions` and `set_extension_enabled`, and `get_tools` to see
+which extension each tool comes from.
+
+Turning off an extension removes everything it registered, providers
+included: with the built-in `llama.cpp` off, its local models are gone until
+it is turned back on. If `settings.json` holds a value Tau cannot read there,
+Tau starts with nothing turned off and reports a warning; `/extensions` then
+refuses to save until the file is fixed.
 `/reload` awaits `session_shutdown(reason="reload")` on the outgoing
 extension generation, clears its UI, re-imports every extension and re-runs
 `setup`, then awaits `session_start(reason="reload")` on the new generation.
@@ -190,6 +218,8 @@ def setup(tau):
     tau.context.paths                 # resolved TauPaths snapshot
     tau.context.project_trusted       # bool: were this cwd's project inputs approved?
     tau.context.project_trust_resolution  # full ProjectTrustResolution, or None
+    tau.context.allowed_tool_names    # the session's --tools allowlist, or None
+    tau.context.project_extensions_enabled  # bool: --project-extensions
     tau.context.is_running, tau.context.has_ui
     tau.context.transcript   # parent conversation, deep-copied AgentMessages
 
@@ -281,7 +311,9 @@ fields are the seam for that:
   `/reload` — so the restriction cannot be bypassed by an extension tool and
   does not need to be re-applied by the host. `None` (the default) keeps every
   tool; unknown names are ignored. Pair it with `skills_enabled=False` for a
-  child that should also get no skills.
+  child that should also get no skills. To give a child no tool its parent
+  lacks, forward `tau.context.allowed_tool_names` here and
+  `tau.context.project_extensions_enabled` to `project_extensions_enabled`.
 
 ### Local-backend registrations
 
@@ -760,6 +792,27 @@ or clears (`None`/empty) a bookmark on an existing session entry using the same
 validation and append-only storage as the `/tree` label editor. It raises for an
 unknown entry ID.
 
+### Headless hosts and background work
+
+These seams matter for extensions that run work of their own while the agent is
+idle, and for clients that drive Tau headless:
+
+- `emit_event(name, data)` sends a named event with JSON data to the host. RPC
+  mode and `--mode json` write it as an `extension_event` record, at any time;
+  the TUI and text print mode ignore it.
+- `register_rpc_command(name, handler)` adds a headless command. The async
+  handler receives the request fields (without `type`/`id`) and returns the
+  response `data`; raising sends an error response. Built-in commands win.
+- `run_in_background(coroutine)` starts a task the host tracks. `tau -p` waits
+  for every tracked task, and for the turns they request through
+  `send_user_message` / `send_custom_message`, before it exits.
+- `set_disabled_tools(names)` hides tools by name from the model (an empty set
+  restores them). Each extension owns its own set and the session hides their
+  union, rebuilding the system prompt; the change applies from the next run and
+  survives `/reload`.
+
+The built-in [subagents](/guides/subagents/) extension uses all four.
+
 ### Custom message rendering
 
 To format an injected message instead of showing it as raw text, register a
@@ -793,7 +846,9 @@ tau.send_custom_message(
 - `send_custom_message(content, *, custom_type, details=None,
   deliver_as="follow_up", trigger_turn=True)` behaves like
   `send_user_message` (the `content` still enters the model's context), but the
-  transcript renders it through the matching renderer. `trigger_turn=False`
+  transcript renders it through the matching renderer. OpenAI Responses and
+  Codex receive the content as user input, without `custom_type` or `details`.
+  `trigger_turn=False`
   queues it **in-memory** for the next run instead of starting one when idle —
   the message is not shown or persisted until that run happens, and is lost if
   the session exits first. Use `append_entry` alongside if you need a durable
@@ -870,7 +925,8 @@ See [`examples/extensions/`](https://github.com/huggingface/tau/tree/main/exampl
 - **`sidebar_status.py`** — adds and updates a host-framed sidebar section.
 - **`prompt_section.py`** — appends a labeled multi-line system-prompt section.
 
-A larger, real-world extension lives in its own repository:
+Tau ships its own subagents as a [built-in extension](/guides/subagents/).
+A larger, real-world third-party extension lives in its own repository:
 [rian-dolphin/tau-subagents](https://github.com/rian-dolphin/tau-subagents)
 ports [pi-subagents](https://github.com/tintinweb/pi-subagents) — an `agent`
 tool that spawns autonomous subagents in-process with their own tools and

@@ -16,15 +16,19 @@ from pydantic import BaseModel
 from tau_agent.messages import AssistantMessage, UserMessage
 from tau_agent.session import JsonlSessionStorage
 from tau_agent.session.entries import SessionEntry
+from tau_agent.tools import AgentTool
 from tau_agent.types import JSONValue
 from tau_coding.commands import CommandRegistry
 from tau_coding.events import CodingSessionEvent
+from tau_coding.extensions.loader import ExtensionStatus
+from tau_coding.extensions.runtime import ExtensionRuntime
 from tau_coding.provider_config import (
     AnthropicProviderConfig,
     OpenAICompatibleProviderConfig,
     ProviderConfig,
     provider_thinking_levels,
 )
+from tau_coding.reload import CodingReloadSummary
 from tau_coding.session import (
     CodingSession,
     ManualCompactionResult,
@@ -56,6 +60,8 @@ class RpcSession(Protocol):
     def available_model_choices(self) -> tuple[ModelChoice, ...]: ...
 
     def provider_config(self, provider_name: str) -> ProviderConfig | None: ...
+
+    def model_thinking(self, choice: ModelChoice) -> tuple[tuple[str, ...], str | None] | None: ...
 
     @property
     def messages(self) -> tuple[object, ...]: ...
@@ -94,6 +100,15 @@ class RpcSession(Protocol):
     def command_registry(self) -> CommandRegistry: ...
 
     @property
+    def extension_statuses(self) -> tuple[ExtensionStatus, ...]: ...
+
+    @property
+    def tools(self) -> tuple[AgentTool, ...]: ...
+
+    @property
+    def extension_tool_sources(self) -> dict[str, str]: ...
+
+    @property
     def state(self) -> object: ...
 
     def prompt(
@@ -101,7 +116,23 @@ class RpcSession(Protocol):
         content: str,
         *,
         streaming_behavior: Literal["steer", "follow_up"] | None = None,
+        source: Literal["interactive", "extension"] = "interactive",
+        custom_type: str | None = None,
+        details: dict[str, JSONValue] | None = None,
     ) -> AsyncIterator[CodingSessionEvent]: ...
+
+    def queue_follow_up_message(
+        self,
+        content: str,
+        *,
+        custom_type: str | None = None,
+        details: dict[str, JSONValue] | None = None,
+    ) -> None: ...
+
+    def continue_queued(self) -> AsyncIterator[CodingSessionEvent] | None: ...
+
+    @property
+    def is_running(self) -> bool: ...
 
     def cancel(self) -> None: ...
 
@@ -135,6 +166,8 @@ class RpcSession(Protocol):
 
     async def set_session_name(self, name: str) -> str: ...
 
+    async def set_extensions_enabled(self, changes: Mapping[str, bool]) -> CodingReloadSummary: ...
+
     async def emit_pending_session_start(self) -> None: ...
 
     async def aclose(self) -> None: ...
@@ -155,11 +188,25 @@ class RpcServer:
         self._stdout = stdout or sys.stdout
         self._write_lock = anyio.Lock()
         self._active_prompt_tasks = 0
+        # Prompts between the command and their first event: the session is
+        # not running yet, but an extension turn must not start beside them.
+        self._prompts_starting = 0
+        self._closing = False
 
     async def run(self) -> None:
         """Serve commands until stdin reaches EOF."""
-        await self._session.emit_pending_session_start()
+        runtime = _extension_runtime(self._session)
         async with anyio.create_task_group() as tasks:
+            if runtime is not None:
+                # Extension events and extension-started turns may arrive at
+                # any time, including between prompts.
+                runtime.set_host_event_listener(self._write_extension_event)
+                runtime.set_turn_requested_callback(
+                    lambda content, custom_type, details: tasks.start_soon(
+                        self._start_extension_turn, content, custom_type, details, tasks
+                    )
+                )
+            await self._session.emit_pending_session_start()
             while True:
                 line = await anyio.to_thread.run_sync(self._stdin.readline)
                 if line == "":
@@ -182,6 +229,11 @@ class RpcServer:
                     await self._error(None, "parse", "Command must be a JSON object")
                     continue
                 await self._dispatch(cast(dict[str, object], value), tasks)
+            # The host is gone: start no more turns and write no more events.
+            self._closing = True
+            if runtime is not None:
+                runtime.set_turn_requested_callback(None)
+                runtime.set_host_event_listener(None)
             if self._active_prompt_tasks:
                 self._session.cancel()
         await self._session.aclose()
@@ -210,14 +262,17 @@ class RpcServer:
                         "Agent is already streaming; set streamingBehavior to steer or followUp"
                     )
                 stream = self._session.prompt(message, streaming_behavior=behavior)
+                self._prompts_starting += 1
                 try:
                     first_event = await anext(stream)
                 except StopAsyncIteration:
                     await self._response(request_id, command_type)
                     return
+                finally:
+                    self._prompts_starting -= 1
                 self._active_prompt_tasks += 1
                 await self._response(request_id, command_type)
-                tasks.start_soon(self._run_prompt, stream, first_event)
+                tasks.start_soon(self._run_prompt, stream, first_event, tasks)
                 return
             if command_type == "abort":
                 self._session.cancel()
@@ -465,6 +520,26 @@ class RpcServer:
                     {"text": selected_text, "cancelled": False},
                 )
                 return
+            if command_type == "get_extensions":
+                await self._response(
+                    request_id, command_type, {"extensions": _extensions_wire(self._session)}
+                )
+                return
+            if command_type == "get_tools":
+                await self._response(
+                    request_id, command_type, {"tools": _tools_wire(self._session)}
+                )
+                return
+            if command_type == "set_extension_enabled":
+                name = _required_string(command, "name")
+                enabled = _required_bool(command, "enabled")
+                if self._active_prompt_tasks:
+                    raise ValueError("Cannot change extensions while the agent is streaming")
+                await self._session.set_extensions_enabled({name: enabled})
+                await self._response(
+                    request_id, command_type, {"extensions": _extensions_wire(self._session)}
+                )
+                return
             if command_type == "get_commands":
                 commands = self._session.command_registry.list_commands()
                 await self._response(
@@ -488,14 +563,101 @@ class RpcServer:
                     },
                 )
                 return
+            extension_command = (
+                runtime.rpc_command(command_type)
+                if (runtime := _extension_runtime(self._session)) is not None
+                else None
+            )
+            if extension_command is not None:
+                params = {
+                    key: cast(JSONValue, value)
+                    for key, value in command.items()
+                    if key not in {"type", "id"}
+                }
+                extension_result = await extension_command.handler(params)
+                await self._response(request_id, command_type, extension_result, include_data=True)
+                return
             raise ValueError(f"Unknown command: {command_type}")
         except Exception as exc:
             await self._error(request_id, command_type, str(exc))
+
+    def _write_extension_event(
+        self, extension: str, event: str, data: dict[str, JSONValue]
+    ) -> None:
+        """Write an extension event immediately, between or during prompts."""
+        payload = json.dumps(
+            _jsonable(
+                {"type": "extension_event", "extension": extension, "event": event, "data": data}
+            ),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        # A synchronous write cannot interleave with `_write`, whose locked
+        # section never yields between writing and flushing a record.
+        self._stdout.write(payload + "\n")
+        self._stdout.flush()
+
+    async def _start_extension_turn(
+        self,
+        content: str,
+        custom_type: str | None,
+        details: dict[str, JSONValue] | None,
+        tasks: anyio.abc.TaskGroup,
+    ) -> None:
+        """Run a message an extension delivered while the session was idle."""
+        if self._closing:
+            return
+        if self._active_prompt_tasks or self._prompts_starting or self._session.is_running:
+            # A run started meanwhile; let it (or the drain after it) read it.
+            self._session.queue_follow_up_message(content, custom_type=custom_type, details=details)
+            return
+        self._active_prompt_tasks += 1
+        started = False
+        try:
+            stream = self._session.prompt(
+                content, source="extension", custom_type=custom_type, details=details
+            )
+            try:
+                first_event = await anext(stream)
+            except StopAsyncIteration:
+                return
+            started = True
+            tasks.start_soon(self._run_prompt, stream, first_event, tasks)
+        except RuntimeError:
+            # Lost a race with another run: queue it for that run instead.
+            self._session.queue_follow_up_message(content, custom_type=custom_type, details=details)
+        except ValueError as exc:
+            await self._write({"type": "rpc_error", "error": str(exc)})
+        finally:
+            if not started:
+                self._active_prompt_tasks -= 1
+
+    async def _drain_queued(self, tasks: anyio.abc.TaskGroup) -> None:
+        """Run messages queued too late for the run that just ended."""
+        if self._closing or self._active_prompt_tasks or self._prompts_starting:
+            return
+        stream = self._session.continue_queued()
+        if stream is None:
+            return
+        self._active_prompt_tasks += 1
+        started = False
+        try:
+            first_event = await anext(stream)
+            started = True
+            tasks.start_soon(self._run_prompt, stream, first_event, tasks)
+        except StopAsyncIteration:
+            pass
+        except (RuntimeError, ValueError) as exc:
+            await self._write({"type": "rpc_error", "error": str(exc)})
+        finally:
+            if not started:
+                self._active_prompt_tasks -= 1
 
     async def _run_prompt(
         self,
         stream: AsyncIterator[CodingSessionEvent],
         first_event: CodingSessionEvent,
+        tasks: anyio.abc.TaskGroup,
     ) -> None:
         try:
             await self._write(first_event)
@@ -505,6 +667,8 @@ class RpcServer:
             await self._write({"type": "rpc_error", "error": str(exc)})
         finally:
             self._active_prompt_tasks -= 1
+            if not self._active_prompt_tasks and not self._closing:
+                tasks.start_soon(self._drain_queued, tasks)
 
     async def _response(
         self,
@@ -603,6 +767,7 @@ def _model_wire(session: RpcSession, *, choice: ModelChoice | None = None) -> di
         else None
     )
     cost = metadata.cost if metadata is not None else {}
+    thinking = session.model_thinking(selected)
     return {
         "id": selected.model,
         "name": metadata.name if metadata is not None and metadata.name else selected.model,
@@ -629,7 +794,39 @@ def _model_wire(session: RpcSession, *, choice: ModelChoice | None = None) -> di
             "cacheRead": cost.get("cacheRead", 0.0),
             "cacheWrite": cost.get("cacheWrite", 0.0),
         },
+        # Tau's own fields: the levels Tau offers for this model (null: unknown), and
+        # the level a session started on it uses (null: none, or picked when it runs).
+        "thinkingLevels": list(thinking[0]) if thinking is not None else None,
+        "thinkingDefault": thinking[1] if thinking is not None else None,
     }
+
+
+def _extensions_wire(session: RpcSession) -> list[dict[str, object]]:
+    return [
+        {
+            "name": status.name,
+            "source": status.source,
+            "path": str(status.path) if status.path is not None else None,
+            "state": status.state,
+        }
+        for status in session.extension_statuses
+    ]
+
+
+def _tools_wire(session: RpcSession) -> list[dict[str, object]]:
+    # The visible tools in the order the model sees them. The extension runtime
+    # records which extension registered each tool (an override of a built-in
+    # name included); every other tool is one of Tau's own.
+    sources = session.extension_tool_sources
+    return [
+        {
+            "name": tool.name,
+            "description": tool.description,
+            "source": "extension" if tool.name in sources else "builtin",
+            "extension": sources.get(tool.name),
+        }
+        for tool in session.tools
+    ]
 
 
 def _session_file(session: RpcSession) -> str | None:
@@ -773,6 +970,11 @@ def _resolve_session_id(session: RpcSession, reference: str) -> str:
         if record.path.resolve(strict=False) == candidate:
             return record.id
     raise ValueError(f"Unknown session: {reference}")
+
+
+def _extension_runtime(session: object) -> ExtensionRuntime | None:
+    runtime = getattr(session, "extension_runtime", None)
+    return runtime if isinstance(runtime, ExtensionRuntime) else None
 
 
 def _jsonable(value: object) -> JSONValue:

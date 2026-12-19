@@ -13,6 +13,7 @@ import httpx
 from tau_agent.messages import (
     AgentMessage,
     AssistantMessage,
+    CustomMessage,
     ImageContent,
     TextContent,
     ThinkingContent,
@@ -44,11 +45,16 @@ from tau_ai.env import (
 )
 from tau_ai.events import AssistantMessageEvent
 from tau_ai.http import create_async_client
-from tau_ai.http_errors import provider_http_error_message
 from tau_ai.model_catalog import RuntimeModel, RuntimeModelCatalog, RuntimeThinkingLevel
 from tau_ai.model_limits import RuntimeModelLimits
 from tau_ai.openai_cache import openai_prompt_cache_key
 from tau_ai.provider import CancellationToken
+from tau_ai.provider_errors import (
+    provider_exception_error_event,
+    provider_http_error_event,
+    provider_stream_error_event,
+    with_attempts,
+)
 from tau_ai.retry import (
     RETRYABLE_TRANSPORT_ERRORS,
     provider_retry_event,
@@ -263,24 +269,22 @@ class OpenAICodexProvider:
                                 if not await wait_for_retry(delay, signal=signal):
                                     return
                                 continue
-                            yield ProviderErrorEvent(
-                                message=provider_http_error_message(
-                                    provider_name=self._config.provider_name,
-                                    status_code=response.status_code,
-                                    body=body_text,
-                                    model=model,
-                                ),
-                                data={
-                                    "status_code": response.status_code,
-                                    "body": body_text,
-                                    "attempts": attempt + 1,
-                                },
+                            yield provider_http_error_event(
+                                provider_name=self._config.provider_name,
+                                status_code=response.status_code,
+                                body=body_text,
+                                attempts=attempt + 1,
+                                model=model,
                             )
                             return
 
                         yield ProviderResponseStartEvent(model=model)
                         stream_error: dict[str, JSONValue] | None = None
-                        async for event in _codex_provider_events(response, signal=signal):
+                        async for event in _codex_provider_events(
+                            response,
+                            signal=signal,
+                            provider_name=self._config.provider_name,
+                        ):
                             if isinstance(
                                 event,
                                 ProviderTextDeltaEvent | ProviderToolCallEvent,
@@ -297,6 +301,8 @@ class OpenAICodexProvider:
                             ):
                                 stream_error = _stream_error_event_data(event)
                                 break
+                            if isinstance(event, ProviderErrorEvent):
+                                event = with_attempts(event, attempt + 1)
                             yield event
                         if stream_error is None:
                             return
@@ -336,13 +342,20 @@ class OpenAICodexProvider:
                         if not await wait_for_retry(delay, signal=signal):
                             return
                         continue
-                    yield ProviderErrorEvent(
-                        message=str(exc),
-                        data={"attempts": attempt + 1},
+                    yield provider_exception_error_event(
+                        provider_name=self._config.provider_name,
+                        exc=exc,
+                        attempts=attempt + 1,
+                        model=model,
                     )
                     return
                 except Exception as exc:  # noqa: BLE001 - provider errors are surfaced as events
-                    yield ProviderErrorEvent(message=str(exc), data={"attempts": attempt + 1})
+                    yield provider_exception_error_event(
+                        provider_name=self._config.provider_name,
+                        exc=exc,
+                        attempts=attempt + 1,
+                        model=model,
+                    )
                     return
 
         return iterator()
@@ -445,7 +458,7 @@ def _messages_to_responses_input(
     items: list[JSONValue] = []
     assistant_index = 0
     for message in messages:
-        if isinstance(message, UserMessage):
+        if isinstance(message, (UserMessage, CustomMessage)):
             text, images = text_and_images(
                 message.content,
                 supports_images=supports_images,
@@ -541,6 +554,7 @@ async def _codex_provider_events(
     response: httpx.Response,
     *,
     signal: CancellationToken | None,
+    provider_name: str = "openai-codex",
 ) -> AsyncIterator[ProviderEvent]:
     content_parts: list[str] = []
     thinking_parts: list[str] = []
@@ -560,17 +574,13 @@ async def _codex_provider_events(
         if not isinstance(event_type, str):
             continue
 
-        if event_type == "error":
-            yield ProviderErrorEvent(
-                message=_error_message(event, fallback="OpenAI Codex returned an error"),
-                data={"event": event},
-            )
-            return
-
-        if event_type == "response.failed":
-            yield ProviderErrorEvent(
-                message=_response_error_message(event),
-                data={"event": event},
+        if event_type in {"error", "response.failed"}:
+            code, message = _stream_error_details(event)
+            yield provider_stream_error_event(
+                provider_name=provider_name,
+                code=code,
+                message=message,
+                event=event,
             )
             return
 
@@ -913,24 +923,6 @@ def _usage_from_response(event: Mapping[str, Any]) -> Usage | None:
         reasoning=reasoning,
         total_tokens=_int_or_zero(raw.get("total_tokens")),
     )
-
-
-def _response_error_message(event: Mapping[str, Any]) -> str:
-    code, message = _stream_error_details(event)
-    if message:
-        return message
-    if code:
-        return f"OpenAI Codex response failed: {code}"
-    return "OpenAI Codex response failed"
-
-
-def _error_message(event: Mapping[str, Any], *, fallback: str) -> str:
-    code, message = _stream_error_details(event)
-    if message:
-        return message
-    if code:
-        return code
-    return fallback
 
 
 def _stream_error_details(event: Mapping[str, Any]) -> tuple[str | None, str | None]:

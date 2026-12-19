@@ -30,7 +30,9 @@ quote them (`tau "skills --help"`) or use `tau -- skills --help`. Longer prompts
 and prompts following print-mode flags keep their literal help tokens.
 
 On TUI and text print-mode startup, Tau may show a non-blocking notice when a
-newer `tau-ai` release is available on PyPI. In the TUI, a cached result is the
+newer release of its PyPI package is available. Starting with 0.5.0, that package
+is `tau` (see [Moving from tau-ai](/quickstart/#moving-from-tau-ai)).
+In the TUI, a cached result is the
 first transcript item and appears in bright yellow; when the daily check is due,
 it runs in the background after the TUI opens and the notice is added once PyPI
 answers. Run `tau update` to upgrade. Disable
@@ -72,6 +74,10 @@ features and fixes.
 | `--auto-compact-threshold INT` | Auto-compact above this rough token estimate |
 | `-e, --extension PATH` | Load an [extension](/guides/extensions/) file or directory (repeatable) |
 | `--no-extensions` | Disable extension directory discovery (explicit `-e` paths still load) |
+| `--enable-extension NAME` | Load an extension for this run even if `settings.json` turns it off (repeatable; `--disable-extension` wins) |
+| `--disable-extension NAME` | Leave an extension off for this run, built-ins included (repeatable; explicit `-e` paths still load) |
+| `--no-subagents` | Turn off the built-in [subagents](/guides/subagents/) for this run (sets `TAU_SUBAGENTS=0`) |
+| `--subagents-depth 1-3` | How many levels of subagents may nest below the main agent (default 2; sets `TAU_SUBAGENTS_MAX_DEPTH`) |
 | `--project-extensions` | Also load trusted `<project>/.tau/extensions`; project trust and this code opt-in are both required |
 | `-a, --approve` | Trust protected project inputs for this invocation only |
 | `-na, --no-approve` | Decline protected project inputs for this invocation only |

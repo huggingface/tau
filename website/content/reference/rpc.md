@@ -23,12 +23,73 @@ carry request IDs.
 The protocol supports Pi-compatible prompting (`prompt`, `steer`, `follow_up`, `abort`), state
 and message inspection, complete Pi-shaped model references, model and thinking cycling,
 auto-compaction control, direct shell commands, HTML export, new/resumed sessions, entry cursors,
-session statistics and trees, forking, last-assistant lookup, session naming, and command
-discovery. Unknown commands and invalid arguments return `success: false` without stopping the
+session statistics and trees, forking, last-assistant lookup, session naming, command
+and tool discovery, and turning extensions on or off. Unknown commands and invalid arguments return `success: false` without stopping the
 process.
 
 Use `agent_settled`, not `agent_end`, to decide that a run is fully idle: retries, overflow
 compaction, or queued continuations can follow `agent_end`.
+
+## Extension commands and events
+
+Extensions can add commands with `register_rpc_command` and report live state with
+`emit_event`. Built-in commands always take precedence. An extension command receives the
+request object without `type` and `id` and answers with a normal response. Extension events
+are written as soon as they happen, between prompts too:
+
+```json
+{"type":"extension_event","extension":"subagents","event":"subagent_end","data":{"id":"3f2a","status":"done"}}
+```
+
+When an extension delivers a message while the session is idle (for example a background
+subagent's `<task-notification>`), RPC mode starts a turn with it, streaming the usual events.
+`--mode json` print mode writes the same `extension_event` records inline.
+
+## Subagents
+
+The built-in [subagents](/guides/subagents/) extension adds these commands. `id` stays the
+request id, so a subagent is named by `subagentId`:
+
+| Command | Fields | Response `data` |
+| --- | --- | --- |
+| `get_subagents` | — | `enabled`, `maxDepth`, `maxConcurrent`, and `subagents` (summaries, all levels) |
+| `get_subagent_messages` | `subagentId` | `id`, `status`, `messages` (live, or read back from its transcript) |
+| `steer_subagent` | `subagentId`, `message` | the subagent summary; fails once it finished |
+| `stop_subagent` | `subagentId` | the summary; stops its own subagents too |
+| `set_subagents` | `enabled?`, `maxDepth?` | the new settings; tools change from the next run |
+
+```json
+{"id":"7","type":"stop_subagent","subagentId":"3f2a9c1d0b4e"}
+```
+
+## Extensions
+
+`get_extensions` lists every extension, built-ins included. `set_extension_enabled` saves the
+change in `settings.json`, reloads extensions and returns the new list; it fails while a prompt
+is streaming or for an unknown name.
+
+```json
+{"id":"1","type":"get_extensions"}
+{"id":"1","type":"response","command":"get_extensions","success":true,"data":{"extensions":[{"name":"llama.cpp","source":"built-in","path":null,"state":"on"}]}}
+{"id":"2","type":"set_extension_enabled","name":"llama.cpp","enabled":false}
+```
+
+`state` is `on`, `off` (turned off by settings or `--disable-extension`) or `failed` (import or
+setup raised).
+
+## Tools
+
+`get_tools` lists the tools the model gets on its next run, in the order it sees them. `source`
+is `builtin` for Tau's own tools and `extension` for a tool an extension registered, built-in
+extensions included; `extension` names it (`null` for built-in tools). An extension tool that
+replaces a built-in of the same name counts as the extension's. Tools an extension hides (such
+as `agent` while subagents are off) are left out, and the list follows `set_extension_enabled`
+and reloads.
+
+```json
+{"id":"1","type":"get_tools"}
+{"id":"1","type":"response","command":"get_tools","success":true,"data":{"tools":[{"name":"read","description":"Read a file…","source":"builtin","extension":null},{"name":"agent","description":"Start a subagent…","source":"extension","extension":"subagents"}]}}
+```
 
 ## Framing
 

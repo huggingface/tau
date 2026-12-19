@@ -112,7 +112,9 @@ Runs a shell command in the working directory.
 
 Combines stdout and stderr, succeeds on exit code `0`, and returns the **tail**
 of large output (truncated to 2,000 lines / 50 KB; the full output is written to
-a temp `.log` file whose path is included in the result). On POSIX, a timeout
+a temp `.log` file whose path is included in the result). Nonzero exits, timeouts,
+and cancelled commands are marked as errors in the transcript and tool execution
+end event, with captured output and exit details preserved. On POSIX, a timeout
 kills the whole process group.
 
 ## Choosing the right tool

@@ -16,6 +16,7 @@ from tau_agent.events import (
 )
 from tau_agent.messages import AssistantMessage, CustomMessage, ToolCall
 from tau_ai.events import TextDeltaEvent
+from tau_ai.provider_errors import assistant_error_text
 from tau_coding.events import AutoRetryEndEvent, AutoRetryStartEvent, CodingSessionEvent
 from tau_coding.extensions.api import CustomMessageMarkup
 from tau_coding.tui.state import format_tool_call_block
@@ -88,7 +89,7 @@ class TranscriptRenderer:
                 self._failed = True
                 self._newline()
                 self._console.print(
-                    Text(f"Error: {event.message.error_message or 'Error'}", style="red")
+                    Text(f"Error: {assistant_error_text(event.message)}", style="red")
                 )
             self._newline(final=True)
             return

@@ -33,3 +33,24 @@ def isolate_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 def prevent_user_home_writes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Keep every test away from the developer's real home configuration."""
     isolate_home(monkeypatch, tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def exclude_subagents_built_in(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Leave the default-on subagents built-in out unless a test opts in.
+
+    It registers tools and prompt guidelines in every session, which would
+    change exact tool lists and system prompts asserted across the suite.
+    Mark a test with ``@pytest.mark.subagents`` to load it.
+    """
+    if request.node.get_closest_marker("subagents") is not None:
+        return
+    import tau_coding.built_in_extensions as declarations
+
+    monkeypatch.setattr(
+        declarations,
+        "BUILT_IN_EXTENSIONS",
+        tuple(item for item in declarations.BUILT_IN_EXTENSIONS if item.name != "subagents"),
+    )

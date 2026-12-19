@@ -25,6 +25,7 @@ from tau_agent import (
     Usage,
     UserMessage,
 )
+from tau_agent.events import MessageStartEvent
 from tau_agent.messages import AssistantMessageDiagnostic, assistant_content
 from tau_agent.provider_events import AssistantErrorEvent
 from tau_agent.session import (
@@ -793,6 +794,41 @@ def _hang_tool(tool_started: asyncio.Event, release: asyncio.Event) -> AgentTool
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("with_tool", [False, True])
+async def test_cancel_at_message_end_preserves_completed_message(
+    tmp_path: Path, with_tool: bool
+) -> None:
+    storage = JsonlSessionStorage(tmp_path / "session.jsonl")
+    (tmp_path / "note.txt").write_text("finished", encoding="utf-8")
+    call = ToolCall(id="call-1", name="read", arguments={"path": "note.txt"})
+    response = AssistantMessage(content=[call] if with_tool else "finished")
+    provider = FakeProvider(
+        [[assistant_done(response)], [assistant_done(AssistantMessage(content="Next"))]]
+    )
+    session = await CodingSession.load(_config(tmp_path, provider, storage))
+    stream = session.prompt("go")
+    target = ToolResultMessage if with_tool else AssistantMessage
+    try:
+        async for event in stream:
+            if isinstance(event, MessageEndEvent) and isinstance(event.message, target):
+                assert event.message.text == "finished"
+                session.cancel()
+                break
+        else:
+            pytest.fail("Expected a completed message")
+    finally:
+        await stream.aclose()
+
+    # Do not let load-time repair hide a duplicate interruption or a missing reply.
+    durable = [e.message for e in await storage.read_all() if isinstance(e, MessageEntry)]
+    assert [m.text for m in durable if isinstance(m, target)] == ["finished"]
+    _assert_messages(session.messages, durable)
+    await _collect_session_events(session.prompt("continue"))
+    _assert_messages(provider.calls[-1][2], [*durable, UserMessage(content="continue")])
+    await session.aclose()
+
+
+@pytest.mark.anyio
 async def test_cancelled_prompt_teardown_persists_interrupted_tool_result(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1425,7 +1461,15 @@ async def test_prompt_queues_steering_while_session_is_running(tmp_path: Path) -
     leaf_entries = [entry for entry in entries if entry.type == "leaf"]
     assert [entry.message for entry in message_entries] == list(session.messages)
     assert leaf_entries == []
-    assert not any(isinstance(event, QueueUpdateEvent) for event in run_events)
+    # The run announces the queue once more, right as it reads the steer, so clients
+    # stop showing it as waiting.
+    queue_reads = [event for event in run_events if isinstance(event, QueueUpdateEvent)]
+    assert queue_reads == [QueueUpdateEvent()]
+    read_at = run_events.index(queue_reads[0])
+    steer_start = run_events[read_at - 1]
+    assert isinstance(steer_start, MessageStartEvent)
+    assert isinstance(steer_start.message, UserMessage)
+    assert steer_start.message.text == "Queued steering"
 
 
 @pytest.mark.anyio
@@ -6534,6 +6578,37 @@ async def test_session_resume_preserves_shell_command_prefix(tmp_path: Path) -> 
     result = await session.run_terminal_command("greet", add_to_context=False)
 
     assert result.output == "resumed-alias"
+
+
+@pytest.mark.anyio
+async def test_session_resume_preserves_cli_append_system_prompt_paths(tmp_path: Path) -> None:
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    first_cwd = tmp_path / "first"
+    second_cwd = tmp_path / "second"
+    first_cwd.mkdir()
+    second_cwd.mkdir()
+    first_record = manager.create_session(cwd=first_cwd, model="fake", title="First")
+    second_record = manager.create_session(cwd=second_cwd, model="fake", title="Second")
+    second_storage = JsonlSessionStorage(second_record.path)
+    append_paths = (tmp_path / "team-rules.md",)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(first_record.path),
+            cwd=first_record.cwd,
+            session_id=first_record.id,
+            session_manager=manager,
+            cli_append_system_prompt_paths=append_paths,
+        )
+    )
+    await second_storage.append(SessionInfoEntry(cwd=str(second_record.cwd)))
+    await second_storage.append(ModelChangeEntry(model="fake"))
+
+    await session.resume(second_record.id)
+
+    assert session.cli_append_system_prompt_paths == append_paths
 
 
 @pytest.mark.anyio
