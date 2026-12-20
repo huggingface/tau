@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from asyncio import AbstractEventLoop, get_running_loop
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from inspect import isawaitable
 from os import environ
@@ -23,6 +24,7 @@ from tau_ai.openai_codex import (
 )
 from tau_ai.openai_compatible import OpenAICompatibleProvider
 from tau_coding.codex_version import CodexClientVersionResolver
+from tau_coding.credential_lock import credential_refresh_lock
 from tau_coding.credentials import FileCredentialStore, OAuthCredential
 from tau_coding.extensions.providers import (
     CredentialReader,
@@ -434,7 +436,7 @@ class OpenAICodexCredentialResolver:
     ) -> OAuthCredential:
         if not oauth_credential_is_expired(credential):
             return credential
-        async with _refresh_lock(credential_name):
+        async with _credential_refresh_guard(self._credential_store, credential_name):
             stored = self._credential_store.get_oauth(credential_name) or credential
             if not oauth_credential_is_expired(stored):
                 return stored
@@ -472,6 +474,23 @@ def _refresh_lock(credential_name: str) -> asyncio.Lock:
     return lock
 
 
+@asynccontextmanager
+async def _credential_refresh_guard(
+    credential_store: FileCredentialStore,
+    credential_name: str,
+) -> AsyncIterator[None]:
+    """Serialize refreshes of one credential across tasks and processes.
+
+    The ``asyncio`` lock orders this process's tasks first, so only one of
+    them polls the file lock. The file lock then orders the processes that
+    share ``credentials.json`` (tlon runs one Tau per chat). Callers re-read
+    the store inside the guard: whoever waited sees the rotated credential and
+    skips its own refresh.
+    """
+    async with _refresh_lock(credential_name), credential_refresh_lock(credential_store.path):
+        yield
+
+
 def _oauth_credential(
     provider: ProviderConfig,
     credential_store: FileCredentialStore,
@@ -498,7 +517,7 @@ class OAuthRuntimeCredentialResolver:
         if credential_name is None:
             raise RuntimeError(f"Provider {self._provider.name} has no credential name")
         oauth_provider = _required_oauth_provider(self._provider.name)
-        async with _refresh_lock(credential_name):
+        async with _credential_refresh_guard(self._credential_store, credential_name):
             # Read inside the lock: a task that waited here while another
             # refreshed sees the rotated credential and skips its own refresh.
             credential = self._credential_store.get_oauth(credential_name)
