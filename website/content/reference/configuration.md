@@ -50,6 +50,7 @@ launching `tau`.
 ├── models-store.json   # refreshed models.dev catalog cache
 ├── codex-models-store.json # account-scoped Codex model snapshot
 ├── credentials.json    # saved API keys / OAuth tokens (0600, atomic writes)
+├── credentials.json.lock # serializes OAuth refreshes across Tau processes
 ├── state/extensions/    # built-in integration state, including llama.cpp
 ├── settings.json       # general settings (trust default, shell prefix, disabled extensions)
 ├── trust.json          # versioned project-input trust decisions
