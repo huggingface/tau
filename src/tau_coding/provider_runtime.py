@@ -40,6 +40,7 @@ from tau_coding.extensions.providers import (
     resolve_provider_auth,
 )
 from tau_coding.oauth import (
+    OAuthError,
     account_id_from_access_token,
     oauth_credential_is_expired,
     refresh_openai_codex_token,
@@ -274,12 +275,14 @@ def create_model_provider(
             )
         return AnthropicProvider(config)
     if isinstance(provider, OpenAICodexProviderConfig):
+        codex_credentials = OpenAICodexCredentialResolver(
+            provider,
+            credential_store=credentials,
+        )
         return OpenAICodexProvider(
             OpenAICodexConfig(
-                credential_resolver=OpenAICodexCredentialResolver(
-                    provider,
-                    credential_store=credentials,
-                ),
+                credential_resolver=codex_credentials,
+                credential_refresher=codex_credentials.refresh_rejected,
                 base_url=provider.base_url,
                 provider_name=provider.name,
                 headers=provider.headers,
@@ -410,12 +413,7 @@ class OpenAICodexCredentialResolver:
             credential = self._credential_store.get_oauth(credential_name)
             if credential is not None:
                 credential = await self._refresh_if_needed(credential_name, credential)
-                if credential.account_id is None:
-                    raise RuntimeError("OpenAI Codex OAuth credential is missing account_id")
-                return OpenAICodexCredentials(
-                    access_token=credential.access,
-                    account_id=credential.account_id,
-                )
+                return self._codex_credentials(credential)
 
         access_token = environ.get(self._provider.api_key_env)
         if access_token:
@@ -429,6 +427,35 @@ class OpenAICodexCredentialResolver:
         credential_hint = f"Run /login {self._provider.name}."
         raise RuntimeError(f"Missing OpenAI Codex OAuth credentials. {credential_hint}")
 
+    async def refresh_rejected(
+        self,
+        rejected: OpenAICodexCredentials,
+    ) -> OpenAICodexCredentials | None:
+        """Return credentials to retry with after the server rejected ``rejected``.
+
+        OpenAI can end a ChatGPT session on its side before the stored expiry,
+        so a 401 is the only signal that the access token is dead. The refresh
+        token usually survives, so refresh now instead of waiting for expiry.
+
+        If the store already holds a different access token, another task or
+        process refreshed (or the user logged in again) while this request was
+        in flight: retry with that token and leave the refresh token unspent.
+        Returns ``None`` when the rejected token did not come from the store
+        (an environment token), since there is nothing to refresh.
+        """
+        credential_name = self._provider.credential_name
+        if not credential_name or self._credential_store.get_oauth(credential_name) is None:
+            return None
+        async with _credential_refresh_guard(self._credential_store, credential_name):
+            stored = self._credential_store.get_oauth(credential_name)
+            if stored is None:
+                return None
+            if stored.access != rejected.access_token:
+                return self._codex_credentials(stored)
+            refreshed = await self._refresh(stored)
+            self._credential_store.set_oauth(credential_name, refreshed)
+        return self._codex_credentials(refreshed)
+
     async def _refresh_if_needed(
         self,
         credential_name: str,
@@ -440,10 +467,29 @@ class OpenAICodexCredentialResolver:
             stored = self._credential_store.get_oauth(credential_name) or credential
             if not oauth_credential_is_expired(stored):
                 return stored
-            refreshed = await refresh_openai_codex_token(stored.refresh)
+            refreshed = await self._refresh(stored)
             if refreshed != stored:
                 self._credential_store.set_oauth(credential_name, refreshed)
         return refreshed
+
+    async def _refresh(self, credential: OAuthCredential) -> OAuthCredential:
+        try:
+            return await refresh_openai_codex_token(credential.refresh)
+        except OAuthError as exc:
+            # A rejected refresh token (revoked, or already spent elsewhere)
+            # cannot recover on its own; only a new login can.
+            raise OAuthError(
+                f"OpenAI Codex login expired and could not be refreshed ({exc}). "
+                f"Run /login {self._provider.name} to sign in again."
+            ) from exc
+
+    def _codex_credentials(self, credential: OAuthCredential) -> OpenAICodexCredentials:
+        if credential.account_id is None:
+            raise RuntimeError("OpenAI Codex OAuth credential is missing account_id")
+        return OpenAICodexCredentials(
+            access_token=credential.access,
+            account_id=credential.account_id,
+        )
 
 
 _REFRESH_LOCKS: MutableMapping[AbstractEventLoop, dict[str, asyncio.Lock]] = WeakKeyDictionary()

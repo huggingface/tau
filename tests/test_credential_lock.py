@@ -160,7 +160,7 @@ asyncio.run(main())
 """
 
 
-@pytest.mark.parametrize("mode", ["expired"])
+@pytest.mark.parametrize("mode", ["expired", "unauthorized"])
 def test_codex_refresh_is_serialized_across_processes(tmp_path: Path, mode: str) -> None:
     """Processes sharing one credentials.json must spend a refresh token once."""
     store = FileCredentialStore(tmp_path / "credentials.json")

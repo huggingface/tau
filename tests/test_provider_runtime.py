@@ -1,10 +1,22 @@
+import asyncio
 from dataclasses import replace
 
+import httpx
 import pytest
 
-from tau_ai import AnthropicProvider, OpenAICodexProvider, OpenAICompatibleProvider
+from tau_agent import UserMessage
+from tau_ai import (
+    AnthropicProvider,
+    AssistantErrorEvent,
+    OpenAICodexConfig,
+    OpenAICodexCredentials,
+    OpenAICodexProvider,
+    OpenAICompatibleProvider,
+)
 from tau_coding import provider_runtime
+from tau_coding.credential_lock import credential_refresh_lock
 from tau_coding.credentials import FileCredentialStore, OAuthCredential
+from tau_coding.oauth import OAuthError
 from tau_coding.provider_config import (
     AnthropicProviderConfig,
     OpenAICodexProviderConfig,
@@ -458,3 +470,314 @@ async def test_openai_codex_credential_resolver_refreshes_expired_credentials(
         expires=9999999999999,
         account_id="new-account",
     )
+
+
+_FRESH_EXPIRY = 9999999999999
+_CODEX_TEXT_SSE = (
+    'data: {"type":"response.output_text.delta","delta":"ok"}\n\n'
+    'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+)
+
+
+def _codex_store(tmp_path, *, access: str = "access-1", expires: int = _FRESH_EXPIRY):
+    store = FileCredentialStore(tmp_path / "credentials.json")
+    store.set_oauth(
+        "openai-codex",
+        OAuthCredential(
+            access=access,
+            refresh=access.replace("access", "refresh"),
+            expires=expires,
+            account_id="account-1",
+        ),
+    )
+    return store
+
+
+def _rotating_refresh(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Fake OpenAI's token endpoint: rotate tokens and reject a spent refresh token."""
+    spent: list[str] = []
+
+    async def fake_refresh(refresh_token: str) -> OAuthCredential:
+        if refresh_token in spent:
+            raise OAuthError("OpenAI Codex token refresh failed (400): refresh_token_reused")
+        spent.append(refresh_token)
+        await asyncio.sleep(0.01)  # let racing tasks reach the same refresh
+        generation = len(spent) + 1
+        return OAuthCredential(
+            access=f"access-{generation}",
+            refresh=f"refresh-{generation}",
+            expires=_FRESH_EXPIRY,
+            account_id="account-1",
+        )
+
+    monkeypatch.setattr(provider_runtime, "refresh_openai_codex_token", fake_refresh)
+    return spent
+
+
+def test_create_model_provider_wires_codex_refresh_on_unauthorized(tmp_path) -> None:
+    provider = create_model_provider(
+        OpenAICodexProviderConfig(),
+        credential_store=FileCredentialStore(tmp_path / "credentials.json"),
+    )
+
+    assert isinstance(provider, OpenAICodexProvider)
+    resolver = provider._config.credential_resolver
+    assert isinstance(resolver, OpenAICodexCredentialResolver)
+    assert provider._config.credential_refresher == resolver.refresh_rejected
+
+
+@pytest.mark.anyio
+async def test_codex_unauthorized_refreshes_once_retries_and_saves(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    store = _codex_store(tmp_path)
+    spent = _rotating_refresh(monkeypatch)
+    resolver = OpenAICodexCredentialResolver(OpenAICodexProviderConfig(), credential_store=store)
+    tokens: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        tokens.append(request.headers["authorization"])
+        if request.headers["authorization"] == "Bearer access-1":
+            return httpx.Response(
+                401,
+                json={"error": {"message": "Your authentication token has expired."}},
+            )
+        return httpx.Response(
+            200, text=_CODEX_TEXT_SSE, headers={"content-type": "text/event-stream"}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICodexProvider(
+            OpenAICodexConfig(
+                credential_resolver=resolver,
+                credential_refresher=resolver.refresh_rejected,
+                base_url="https://chatgpt.test/backend-api",
+                max_retries=0,
+            ),
+            client=client,
+        )
+        events = [
+            event
+            async for event in provider.stream_response(
+                model="gpt-5.5",
+                system="You are Tau.",
+                messages=[UserMessage(content="Say ok")],
+                tools=[],
+            )
+        ]
+
+    assert events[-1].type == "done"
+    assert spent == ["refresh-1"]
+    assert tokens == ["Bearer access-1", "Bearer access-2"]
+    assert store.get_oauth("openai-codex") == OAuthCredential(
+        access="access-2",
+        refresh="refresh-2",
+        expires=_FRESH_EXPIRY,
+        account_id="account-1",
+    )
+
+
+@pytest.mark.anyio
+async def test_codex_unauthorized_after_refresh_surfaces_without_looping(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    store = _codex_store(tmp_path)
+    spent = _rotating_refresh(monkeypatch)
+    resolver = OpenAICodexCredentialResolver(OpenAICodexProviderConfig(), credential_store=store)
+    requests = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return httpx.Response(401, json={"error": {"code": "token_expired"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICodexProvider(
+            OpenAICodexConfig(
+                credential_resolver=resolver,
+                credential_refresher=resolver.refresh_rejected,
+                base_url="https://chatgpt.test/backend-api",
+                provider_name="openai-codex",
+                max_retries=3,
+            ),
+            client=client,
+        )
+        events = [
+            event
+            async for event in provider.stream_response(
+                model="gpt-5.5",
+                system="You are Tau.",
+                messages=[UserMessage(content="Say ok")],
+                tools=[],
+            )
+        ]
+
+    assert requests == 2
+    assert spent == ["refresh-1"]
+    assert isinstance(events[-1], AssistantErrorEvent)
+    assert events[-1].error.error_message == (
+        "openai-codex request failed with status 401 for model gpt-5.5: "
+        "token_expired (after 2 attempts)"
+    )
+
+
+@pytest.mark.anyio
+async def test_codex_refresh_rejected_uses_newer_stored_token_without_refreshing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    # Another task or process already rotated the token after our request left.
+    store = _codex_store(tmp_path, access="access-2")
+    spent = _rotating_refresh(monkeypatch)
+    resolver = OpenAICodexCredentialResolver(OpenAICodexProviderConfig(), credential_store=store)
+
+    credentials = await resolver.refresh_rejected(
+        OpenAICodexCredentials(access_token="access-1", account_id="account-1")
+    )
+
+    assert credentials == OpenAICodexCredentials(access_token="access-2", account_id="account-1")
+    assert spent == []
+
+
+@pytest.mark.anyio
+async def test_codex_concurrent_unauthorized_resolvers_refresh_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    store = _codex_store(tmp_path)
+    spent = _rotating_refresh(monkeypatch)
+    rejected = OpenAICodexCredentials(access_token="access-1", account_id="account-1")
+    resolvers = [
+        OpenAICodexCredentialResolver(
+            OpenAICodexProviderConfig(),
+            credential_store=FileCredentialStore(store.path),
+        )
+        for _ in range(3)
+    ]
+
+    results = await asyncio.gather(*(resolver.refresh_rejected(rejected) for resolver in resolvers))
+
+    assert spent == ["refresh-1"]
+    assert {credentials.access_token for credentials in results if credentials} == {"access-2"}
+    saved = store.get_oauth("openai-codex")
+    assert saved is not None
+    assert saved.refresh == "refresh-2"
+
+
+@pytest.mark.anyio
+async def test_codex_failed_refresh_after_unauthorized_names_login_command(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    store = _codex_store(tmp_path)
+
+    async def revoked(_refresh_token: str) -> OAuthCredential:
+        raise OAuthError("OpenAI Codex token refresh failed (401): refresh_token_invalidated")
+
+    monkeypatch.setattr(provider_runtime, "refresh_openai_codex_token", revoked)
+    resolver = OpenAICodexCredentialResolver(OpenAICodexProviderConfig(), credential_store=store)
+    requests = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return httpx.Response(401, json={"error": {"code": "token_expired"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICodexProvider(
+            OpenAICodexConfig(
+                credential_resolver=resolver,
+                credential_refresher=resolver.refresh_rejected,
+                base_url="https://chatgpt.test/backend-api",
+                provider_name="openai-codex",
+                max_retries=3,
+            ),
+            client=client,
+        )
+        events = [
+            event
+            async for event in provider.stream_response(
+                model="gpt-5.5",
+                system="You are Tau.",
+                messages=[UserMessage(content="Say ok")],
+                tools=[],
+            )
+        ]
+
+    assert requests == 1
+    assert isinstance(events[-1], AssistantErrorEvent)
+    assert "refresh_token_invalidated" in events[-1].error.error_message
+    assert "Run /login openai-codex to sign in again." in events[-1].error.error_message
+    # The dead credential stays for /login to replace; nothing is deleted.
+    saved = store.get_oauth("openai-codex")
+    assert saved is not None
+    assert saved.access == "access-1"
+
+
+@pytest.mark.anyio
+async def test_codex_failed_expiry_refresh_names_login_command(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    store = _codex_store(tmp_path, expires=1)
+
+    async def revoked(_refresh_token: str) -> OAuthCredential:
+        raise OAuthError("OpenAI Codex token refresh failed (400): refresh_token_reused")
+
+    monkeypatch.setattr(provider_runtime, "refresh_openai_codex_token", revoked)
+    resolver = OpenAICodexCredentialResolver(OpenAICodexProviderConfig(), credential_store=store)
+
+    with pytest.raises(OAuthError, match=r"Run /login openai-codex to sign in again\."):
+        await resolver()
+
+
+@pytest.mark.anyio
+async def test_codex_refresh_rejected_cannot_refresh_an_environment_token(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    spent = _rotating_refresh(monkeypatch)
+    resolver = OpenAICodexCredentialResolver(
+        OpenAICodexProviderConfig(),
+        credential_store=FileCredentialStore(tmp_path / "credentials.json"),
+    )
+
+    credentials = await resolver.refresh_rejected(
+        OpenAICodexCredentials(access_token="env-token", account_id="account-1")
+    )
+
+    assert credentials is None
+    assert spent == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("path", ["expired", "unauthorized"])
+async def test_codex_refresh_waits_for_the_cross_process_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    path: str,
+) -> None:
+    store = _codex_store(tmp_path, expires=1 if path == "expired" else _FRESH_EXPIRY)
+    spent = _rotating_refresh(monkeypatch)
+    resolver = OpenAICodexCredentialResolver(OpenAICodexProviderConfig(), credential_store=store)
+
+    async def resolve() -> OpenAICodexCredentials | None:
+        if path == "expired":
+            return await resolver()
+        return await resolver.refresh_rejected(
+            OpenAICodexCredentials(access_token="access-1", account_id="account-1")
+        )
+
+    # Another process holds the lock: the refresh must wait for it.
+    async with credential_refresh_lock(store.path):
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(resolve(), timeout=0.2)
+    assert spent == []
+
+    credentials = await resolve()
+
+    assert credentials is not None
+    assert credentials.access_token == "access-2"
+    assert spent == ["refresh-1"]
