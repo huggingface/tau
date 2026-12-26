@@ -9,7 +9,7 @@ from tau_coding import (
     load_prompt_templates_with_diagnostics,
     render_prompt_template,
 )
-from tau_coding.prompt_templates import PromptTemplate
+from tau_coding.prompt_templates import PromptTemplate, parse_prompt_template_arguments
 from tau_coding.resources import ResourceError
 
 
@@ -165,6 +165,54 @@ def test_expand_prompt_template_command_supports_pi_argument_defaults_and_slices
     assert expand_prompt_template_command("/example one two three", [template]) == (
         "count=one rest=two three limited=two all=one two three"
     )
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    (
+        ('""', [""]),
+        ("''", [""]),
+        ('"" two', ["", "two"]),
+        ('one "" two', ["one", "", "two"]),
+        ('one ""', ["one", ""]),
+        ("\"\" ''", ["", ""]),
+        ('""word', ["word"]),
+        ('word""', ["word"]),
+        ("\"two words\" 'single quoted'", ["two words", "single quoted"]),
+        ("   one\t  two\n", ["one", "two"]),
+        ("   \t\n", []),
+    ),
+)
+def test_parse_prompt_template_arguments_preserves_empty_quotes(
+    arguments: str, expected: list[str]
+) -> None:
+    assert parse_prompt_template_arguments(arguments) == expected
+
+
+@pytest.mark.parametrize(
+    ("invocation", "expected"),
+    (
+        ('/example "" next', "first=default second=next third= limited=next"),
+        ("/example '' next", "first=default second=next third= limited=next"),
+        ('/example first "" last', "first=first second= third=last limited="),
+        ('/example "two words" "" last', "first=two words second= third=last limited="),
+        ("/example \"\" '' last", "first=default second= third=last limited="),
+        ('/example first last ""', "first=first second=last third= limited=last"),
+        ('/example ""', "first=default second= third= limited="),
+        ("/example   first   last", "first=first second=last third= limited=last"),
+        ("/example first\tlast", "first=first second=last third= limited=last"),
+    ),
+)
+def test_expand_prompt_template_command_preserves_empty_quoted_positions(
+    invocation: str, expected: str
+) -> None:
+    template = PromptTemplate(
+        name="example",
+        path=Path("example.md"),
+        content="first=${1:-default} second=$2 third=$3 limited=${@:2:1}",
+    )
+
+    assert expand_prompt_template_command(invocation, [template]) == expected
 
 
 def test_expand_prompt_template_command_blanks_missing_custom_variables() -> None:
