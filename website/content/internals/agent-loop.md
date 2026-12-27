@@ -27,6 +27,11 @@ An explicit error in a Chat Completions stream ends the turn even if the HTTP
 request succeeded. Tau keeps partial text for diagnosis but does not execute
 any tool calls buffered from that response.
 
+For Mistral, Tau waits for a finish reason or the `[DONE]` marker before
+running buffered tools. If the stream ends without either marker, reports
+an error, or sends invalid JSON, Tau keeps the partial text and ends the
+turn with an error. Empty data frames are ignored.
+
 `AgentHarness.prompt()` and `continue_()` return lazy streams. A run starts on
 first iteration, so discarding an unstarted stream leaves the harness idle.
 Only one stream can run at a time, even if several were prepared while idle.
