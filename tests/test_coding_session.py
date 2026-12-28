@@ -3475,6 +3475,33 @@ async def test_session_expands_prompt_templates_as_slash_commands(tmp_path: Path
 
 
 @pytest.mark.anyio
+async def test_session_preserves_empty_prompt_template_argument(tmp_path: Path) -> None:
+    resource_root = tmp_path / "resources"
+    prompts_dir = resource_root / "prompts"
+    prompts_dir.mkdir(parents=True)
+    (prompts_dir / "review.md").write_text("Branch: ${1:-main}\nReview: $2", encoding="utf-8")
+    provider = FakeProvider(
+        [[assistant_start(model="fake"), assistant_done(message=AssistantMessage(content="Done"))]]
+    )
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=provider,
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+            resource_paths=TauResourcePaths(root=resource_root, agents_root=None),
+        )
+    )
+
+    invocation = '/review "" "src/my module.py"'
+    assert session.handle_command(invocation).handled is False
+    await _collect_session_events(session.prompt(invocation))
+
+    assert provider.calls[0][2][0].content == "Branch: main\nReview: src/my module.py"
+
+
+@pytest.mark.anyio
 async def test_reserved_prompts_template_cannot_shadow_picker_command(tmp_path: Path) -> None:
     resource_root = tmp_path / "resources"
     prompts_dir = resource_root / "prompts"

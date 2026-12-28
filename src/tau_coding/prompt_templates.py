@@ -80,23 +80,26 @@ def parse_prompt_template_arguments(text: str) -> list[str]:
     arguments: list[str] = []
     current: list[str] = []
     quote: str | None = None
+    closed_quote = False
 
     for character in text:
         if quote is not None:
             if character == quote:
                 quote = None
+                closed_quote = True
             else:
                 current.append(character)
         elif character in {"'", '"'}:
             quote = character
         elif character.isspace():
-            if current:
+            if current or closed_quote:
                 arguments.append("".join(current))
                 current = []
+                closed_quote = False
         else:
             current.append(character)
 
-    if current:
+    if current or closed_quote:
         arguments.append("".join(current))
     return arguments
 

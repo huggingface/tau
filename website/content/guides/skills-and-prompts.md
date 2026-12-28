@@ -143,7 +143,9 @@ Additional instructions: ${@:2}
 ```
 
 Invoke it with `/wt add caching`. Quoted arguments are preserved as one
-positional argument, for example `/wt add "shared caching"`. Legacy
+positional argument, for example `/wt add "shared caching"`. An empty quoted
+argument (`""` or `''`) also occupies one position, so subsequent arguments
+keep their indices. Legacy
 `{{ arguments }}` and `{{ args }}` placeholders remain supported.
 
 If a template has no argument placeholder, your arguments are appended after a
