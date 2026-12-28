@@ -6,6 +6,7 @@ import asyncio
 import string
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from os import environ
 from pathlib import Path
@@ -163,7 +164,7 @@ from tau_coding.session_manager import (
     SessionManager,
     normalize_session_name,
 )
-from tau_coding.session_stats import SessionStats, calculate_session_stats
+from tau_coding.session_stats import SessionStats, calculate_session_stats, usage_cost
 from tau_coding.skills import Skill, expand_skill_command, load_skills_with_diagnostics
 from tau_coding.system_prompt import (
     BuildSystemPromptOptions,
@@ -188,6 +189,17 @@ SESSION_NAME_SYSTEM_PROMPT = (
     "You write concise coding-agent session names. Reply with only a short title, "
     "maximum four words, no quotes, no punctuation-only output."
 )
+PROMPT_SUGGESTION_MAX_CHARS = 80
+PROMPT_SUGGESTION_REQUEST = (
+    "This is an automatic request from the app, not the user's next message. Predict what the "
+    "user is most likely to send next in this conversation, for example accepting a step you "
+    "offered, answering your question, or an obvious follow-up. Reply with only that message: "
+    f"one line of at most {PROMPT_SUGGESTION_MAX_CHARS} characters, in the user's own voice and "
+    "language, without quotes or explanation. Do not call tools or continue the work. If nothing "
+    "useful comes to mind, reply with only NONE."
+)
+# Set while a suggestion's request runs, so its response headers are not recorded.
+_suggesting_prompt: ContextVar[bool] = ContextVar("tau_suggesting_prompt", default=False)
 TREE_RUNNING_MESSAGE = "Tau is still working. Press Escape to interrupt before using /tree."
 
 
@@ -253,6 +265,14 @@ class ModelSelectionResult:
 
     choice: ModelChoice
     changed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PromptSuggestion:
+    """What the user might send next, and what asking the model cost."""
+
+    text: str | None = None
+    usage: Usage | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2486,6 +2506,8 @@ class CodingSession:
             return
 
     def _observe_response_headers(self, headers: Mapping[str, str]) -> None:
+        if _suggesting_prompt.get():
+            return
         if self.provider_name != "huggingface" or self._inference_provider_mode != "automatic":
             return
         route = next(
@@ -4329,6 +4351,48 @@ class CodingSession:
                 )
         return _sanitize_session_name(final_text if final_text is not None else "".join(text_parts))
 
+    async def suggest_prompt(self) -> PromptSuggestion:
+        """Ask the active model what the user might send next, leaving no trace.
+
+        The request keeps the conversation's thinking level: providers render it
+        into the cached prefix, so lowering it would re-bill the whole transcript.
+        """
+        messages = self._harness.messages
+        last = messages[-1] if messages else None
+        if (
+            not isinstance(last, AssistantMessage)
+            or last.stop_reason in {"error", "aborted"}
+            or last.tool_calls
+        ):
+            return PromptSuggestion()
+        provider_name = self._provider_name
+        model = self._harness.config.model
+        answer: AssistantMessage | None = None
+        token = _suggesting_prompt.set(True)
+        try:
+            async for event in self._harness.stream_aside(
+                UserMessage(content=PROMPT_SUGGESTION_REQUEST)
+            ):
+                if isinstance(event, AssistantDoneEvent):
+                    answer = event.message
+                elif isinstance(event, AssistantErrorEvent):
+                    raise RuntimeError(
+                        f"Prompt suggestion failed: {event.error.error_message or event.reason}"
+                    )
+        finally:
+            _suggesting_prompt.reset(token)
+        if answer is None:
+            raise RuntimeError("Prompt suggestion failed: the provider sent no answer")
+        usage = answer.usage
+        rates = self._pricing_for_response(
+            provider_name, model, usage.input + usage.cache_read + usage.cache_write
+        )
+        if rates is not None:
+            usage = usage.model_copy(update={"cost": usage_cost(usage, rates)})
+        # Text beside a tool call is the model carrying on with the work.
+        text = None if answer.tool_calls else _sanitize_prompt_suggestion(answer.text)
+        return PromptSuggestion(text=text, usage=usage)
+
     def _provider_is_usable(self, provider: ProviderConfig) -> bool:
         return provider_has_usable_credentials(
             provider,
@@ -5301,6 +5365,28 @@ def _sanitize_session_name(text: str) -> str | None:
     if not words:
         return None
     return " ".join(words[:4])
+
+
+def _sanitize_prompt_suggestion(text: str) -> str | None:
+    """Return the answer's first line, unquoted and shortened at a word."""
+    line = next((" ".join(line.split()) for line in text.splitlines() if line.strip()), "")
+    for opening, closing in ('""', "''", "``", "“”", "‘’", "«»"):
+        inner = line[1:-1]
+        if (
+            line.startswith(opening)
+            and line.endswith(closing)
+            and opening not in inner
+            and closing not in inner
+        ):
+            line = inner.strip()
+            break
+    if line.strip(string.punctuation).upper() in {"", "NONE"}:
+        return None
+    if len(line) > PROMPT_SUGGESTION_MAX_CHARS:
+        cut = line.rfind(" ", PROMPT_SUGGESTION_MAX_CHARS // 2, PROMPT_SUGGESTION_MAX_CHARS + 1)
+        # Languages written without spaces have no word to cut at.
+        line = line[: cut if cut > 0 else PROMPT_SUGGESTION_MAX_CHARS].rstrip(" ,;:-")
+    return line
 
 
 def _fallback_session_name(first_message: str) -> str | None:
