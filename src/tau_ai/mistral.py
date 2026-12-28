@@ -21,6 +21,7 @@ from tau_agent.messages import (
 from tau_agent.tools import AgentTool, ToolCall
 from tau_agent.types import JSONValue
 from tau_ai._provider_events import (
+    ProviderErrorEvent,
     ProviderEvent,
     ProviderResponseEndEvent,
     ProviderResponseStartEvent,
@@ -37,7 +38,11 @@ from tau_ai.env import OpenAICompatibleConfig
 from tau_ai.events import AssistantMessageEvent
 from tau_ai.http import create_async_client
 from tau_ai.provider import CancellationToken
-from tau_ai.provider_errors import provider_exception_error_event, provider_http_error_event
+from tau_ai.provider_errors import (
+    provider_exception_error_event,
+    provider_http_error_event,
+    provider_stream_error_event,
+)
 from tau_ai.retry import (
     RETRYABLE_TRANSPORT_ERRORS,
     provider_retry_event,
@@ -172,7 +177,7 @@ class MistralConversationsProvider:
                             for parser_event in events:
                                 yield parser_event
                             if stop:
-                                break
+                                return
                         for parser_event in parser.finalize():
                             yield parser_event
                         return
@@ -232,16 +237,36 @@ class _MistralStreamParser:
 
     def feed(self, event: str) -> tuple[list[ProviderEvent], bool]:
         if event == "[DONE]":
-            return [], True
+            return self.finalize(saw_done=True), True
         chunk = _loads_object(event)
         if chunk is None:
-            return [], False
+            return [ProviderErrorEvent(message="Mistral returned an invalid JSON chunk")], True
+
         choice = _first_choice(chunk)
+        error = chunk.get("error")
+        if choice is not None:
+            if error is None:
+                error = choice.get("error")
+            reason = choice.get("finish_reason") or choice.get("finishReason")
+            if isinstance(reason, str) and reason.strip():
+                self._finish_reason = reason
+
+        # An error can arrive after a complete tool call. Never finalize that call.
+        if self._finish_reason == "error" or isinstance(error, Mapping) or error:
+            message = error.get("message") if isinstance(error, Mapping) else error
+            code = error.get("code") if isinstance(error, Mapping) else None
+            if not message and self._finish_reason == "error":
+                message = "finish_reason was 'error'"
+            return [
+                provider_stream_error_event(
+                    provider_name="Mistral",
+                    code=str(code) if code is not None else None,
+                    message=message if isinstance(message, str) else None,
+                    event=chunk,
+                )
+            ], True
         if choice is None:
             return [], False
-        self._finish_reason = (
-            choice.get("finish_reason") or choice.get("finishReason") or self._finish_reason
-        )
         delta = choice.get("delta")
         if not isinstance(delta, Mapping):
             return [], False
@@ -261,7 +286,11 @@ class _MistralStreamParser:
             builder.add_delta(tool_call_delta)
         return events, False
 
-    def finalize(self) -> list[ProviderEvent]:
+    def finalize(self, *, saw_done: bool = False) -> list[ProviderEvent]:
+        if not saw_done and self._finish_reason is None:
+            return [
+                ProviderErrorEvent(message="Mistral stream ended without finish_reason or [DONE]")
+            ]
         tool_calls = [
             builder.build(index) for index, builder in sorted(self._tool_call_builders.items())
         ]
@@ -469,7 +498,7 @@ def _parse_sse_line(line: str) -> str | None:
     line = line.strip()
     if not line or not line.startswith("data:"):
         return None
-    return line.removeprefix("data:").strip()
+    return line.removeprefix("data:").strip() or None
 
 
 def _loads_object(value: str) -> dict[str, JSONValue] | None:
