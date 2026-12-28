@@ -56,9 +56,15 @@ Claude Code identity and may be billed as extra usage rather than consuming
 ordinary Claude plan limits. Check Anthropic's current account terms before
 using it.
 
-OAuth tokens refresh automatically. `/logout` removes Tau's local credential,
-but does not revoke the grant remotely; use the provider's account settings for
-remote revocation.
+OAuth tokens refresh automatically before they expire. `openai-codex` also
+refreshes when OpenAI rejects a token early with HTTP 401, then retries the
+request once, so a ChatGPT session ended on OpenAI's side does not need a new
+`/login`. If the refresh itself is rejected, the error tells you to run
+`/login openai-codex`. Tau processes that share one Tau home take turns
+refreshing (through `credentials.json.lock`), so they never spend the same
+refresh token twice. `/logout` removes Tau's local credential, but does not
+revoke the grant remotely; use the provider's account settings for remote
+revocation.
 
 #### OpenAI prompt caching
 
