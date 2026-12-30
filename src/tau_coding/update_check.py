@@ -21,6 +21,7 @@ UPDATE_CHECK_INTERVAL = timedelta(days=1)
 UPDATE_CHECK_FAILURE_RETRY_INTERVAL = timedelta(hours=1)
 UPDATE_CHECK_TIMEOUT_SECONDS = 1.5
 UPDATE_CHECK_ENV_DISABLE = "TAU_NO_UPDATE_CHECK"
+RELEASE_NOTES_URL = "https://twotimespi.dev/releases/"
 RELEASE_NOTES_STATE_FILENAME = "release-notes-state.json"
 RELEASE_NOTES_PATH = Path(__file__).resolve().parent / "data" / "release-notes" / "releases.json"
 
@@ -86,25 +87,17 @@ class ReleaseNotesNotice:
 
     @property
     def notes(self) -> tuple[str, ...]:
-        """Return all release note items included in this notice."""
-        return tuple(item for entry in self.entries for item in entry.transcript_items)
+        """Return the first three highlights in release-note order."""
+        return self.entries[0].transcript_items[:3] if self.entries else ()
 
     @property
     def message(self) -> str:
         """Return a compact markdown release-notes block for the transcript."""
-        if self.entries:
-            version_blocks = [self._format_entry(entry) for entry in self.entries]
-            body = "\n\n".join(version_blocks)
-        else:
-            body = "- See the changelog for details."
-        return f"Tau updated to {self.current_version}\n\n{body}"
-
-    def _format_entry(self, entry: ReleaseNotesEntry) -> str:
-        section_blocks: list[str] = []
-        for section in entry.sections:
-            bullets = "\n".join(f"- {item}" for item in section.items)
-            section_blocks.append(f"**{section.title}**\n{bullets}")
-        return "\n\n".join(section_blocks)
+        blocks = [f"Tau updated to {self.current_version}"]
+        if notes := self.notes:
+            blocks.append("\n".join(f"- {item}" for item in notes))
+        blocks.append(f"[Full changelog]({RELEASE_NOTES_URL})")
+        return "\n\n".join(blocks)
 
 
 def startup_update_notice(
@@ -198,7 +191,8 @@ def startup_release_notes_notice(
         return None
 
     try:
-        if Version(current_version) <= Version(previous_version):
+        current = Version(current_version)
+        if current <= Version(previous_version):
             return None
     except InvalidVersion:
         return None
@@ -209,15 +203,10 @@ def startup_release_notes_notice(
         except Exception:  # noqa: BLE001 - a broken bundled file must not block startup
             release_notes = ()
 
-    entries = release_notes_between(
-        previous_version,
-        current_version,
-        release_notes,
-    )
     return ReleaseNotesNotice(
         current_version=current_version,
         previous_version=previous_version,
-        entries=entries,
+        entries=_release_notes_for_version(current, release_notes),
     )
 
 
@@ -227,6 +216,19 @@ def load_release_notes(path: Path | None = None) -> tuple[ReleaseNotesEntry, ...
     if not isinstance(data, list):
         raise ValueError("release notes must be a JSON array")
     return tuple(_parse_release_notes_entry(item) for item in data)
+
+
+def _release_notes_for_version(
+    current: Version, release_notes: tuple[ReleaseNotesEntry, ...]
+) -> tuple[ReleaseNotesEntry, ...]:
+    """Return only the installed release, never a skipped release as a fallback."""
+    for entry in release_notes:
+        try:
+            if Version(entry.version) == current:
+                return (entry,)
+        except InvalidVersion:
+            continue
+    return ()
 
 
 def release_notes_between(

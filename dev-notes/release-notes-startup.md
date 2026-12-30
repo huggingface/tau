@@ -10,7 +10,14 @@ The same file is used by:
 
 Tau records the last installed version seen at startup in `~/.tau/cache/release-notes-state.json`.
 
-On the first run it only writes the current version. On later runs, if the installed version is newer than the recorded version, the TUI prepends a status-style transcript item with release highlights for versions between the old and new versions.
+The first run only records the installed version. The TUI shows a notice once
+when that version increases. To keep startup short even after skipped releases,
+it shows only the first three items from the installed release, in the order
+sections and items appear in the JSON file. Put the highlights first.
+
+The notice always links to the [full changelog](https://twotimespi.dev/releases/).
+If the file is missing or malformed, or no entry matches the installed version
+under PEP 440, the notice shows just the version and link.
 
 This keeps the reusable agent harness unchanged: release-note detection lives in `tau_coding.update_check`, and the TUI consumes the resulting startup notice as display state.
 

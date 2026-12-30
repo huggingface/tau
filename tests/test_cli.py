@@ -752,7 +752,10 @@ async def test_run_openai_tui_combines_release_notes_and_update_notice(
     assert calls == [
         (
             "Tau 0.1.3 is available (installed: 0.1.2). Run `tau update` to upgrade.",
-            ("Tau updated to 0.1.2\n\n**New**\n- Release note",),
+            (
+                "Tau updated to 0.1.2\n\n- Release note\n\n"
+                "[Full changelog](https://twotimespi.dev/releases/)",
+            ),
             (tmp_path / "append.md",),
             "Custom base",
             "Custom append",
