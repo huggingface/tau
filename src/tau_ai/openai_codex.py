@@ -617,6 +617,7 @@ async def _codex_provider_events(
     tools_by_output_index: dict[int, _ToolCallBuilder] = {}
     finish_reason: str | None = None
     usage: Usage | None = None
+    terminal_received = False
 
     async for event in _iter_sse_objects(response):
         if signal is not None and signal.is_cancelled():
@@ -750,9 +751,15 @@ async def _codex_provider_events(
             "response.completed",
             "response.incomplete",
         }:
+            terminal_received = True
             finish_reason = _finish_reason_from_response(event)
             usage = _usage_from_response(event) or usage
             break
+
+    # A clean transport EOF is not a confirmed response completion.
+    # Let the canonicalizer report an error with the partial streamed content.
+    if not terminal_received:
+        return
 
     content = assistant_content("".join(content_parts), tool_calls)
     if thinking_parts:

@@ -527,12 +527,14 @@ class _ChatStreamParser:
         self._thinking_signature: str | None = None
         self._tool_call_builders: dict[int, _ToolCallBuilder] = {}
         self._finish_reason: str | None = None
+        self._terminal_received = False
         self._usage: Usage | None = None
         self._parse_openrouter_metadata = parse_openrouter_metadata
         self._selected_openrouter_providers: set[str] = set()
 
     def feed(self, event: str) -> tuple[list[ProviderEvent], bool]:
         if event == "[DONE]":
+            self._terminal_received = True
             return [], True
 
         chunk = _loads_object(event)
@@ -580,6 +582,8 @@ class _ChatStreamParser:
             self._usage = _parse_chunk_usage(choice_usage)
 
         self._finish_reason = choice.get("finish_reason") or self._finish_reason
+        if self._finish_reason is not None:
+            self._terminal_received = True
         delta = choice.get("delta")
         if not isinstance(delta, Mapping):
             return [], False
@@ -608,6 +612,9 @@ class _ChatStreamParser:
         return events, False
 
     def finalize(self) -> list[ProviderEvent]:
+        # Do not build buffered tools or a successful end from premature EOF.
+        if not self._terminal_received:
+            return []
         tool_calls = [
             builder.build(index) for index, builder in sorted(self._tool_call_builders.items())
         ]
@@ -651,6 +658,7 @@ class _ResponsesStreamParser:
         self._reasoning_items: dict[str, dict[str, JSONValue]] = {}
         self._tool_call_builders: dict[str, _ResponsesToolCallBuilder] = {}
         self._status: str | None = None
+        self._terminal_received = False
         self._usage: Usage | None = None
 
     def feed(self, event: str) -> tuple[list[ProviderEvent], bool]:
@@ -721,7 +729,8 @@ class _ResponsesStreamParser:
                 output_index=chunk.get("output_index"),
             )
 
-        elif chunk_type in ("response.completed", "response.incomplete"):
+        elif chunk_type in ("response.completed", "response.done", "response.incomplete"):
+            self._terminal_received = True
             self._status = _responses_finish_reason(chunk)
             self._usage = _usage_from_responses_event(chunk) or self._usage
             return [], True
@@ -739,6 +748,8 @@ class _ResponsesStreamParser:
         return [], False
 
     def finalize(self) -> list[ProviderEvent]:
+        if not self._terminal_received:
+            return []
         tool_calls = [
             builder.build(index)
             for index, builder in enumerate(_ordered_builders(self._tool_call_builders))
