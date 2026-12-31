@@ -23,8 +23,8 @@ carry request IDs.
 The protocol supports Pi-compatible prompting (`prompt`, `steer`, `follow_up`, `abort`), state
 and message inspection, complete Pi-shaped model references, model and thinking cycling,
 auto-compaction control, direct shell commands, HTML export, new/resumed sessions, entry cursors,
-session statistics and trees, forking, last-assistant lookup, session naming, command
-and tool discovery, and turning extensions on or off. Unknown commands and invalid arguments return `success: false` without stopping the
+session statistics and trees, forking, last-assistant lookup, session naming, prompt
+suggestions, command and tool discovery, and turning extensions on or off. Unknown commands and invalid arguments return `success: false` without stopping the
 process.
 
 Use `agent_settled`, not `agent_end`, to decide that a run is fully idle: retries, overflow
@@ -90,6 +90,28 @@ and reloads.
 {"id":"1","type":"get_tools"}
 {"id":"1","type":"response","command":"get_tools","success":true,"data":{"tools":[{"name":"read","description":"Read a file…","source":"builtin","extension":null},{"name":"agent","description":"Start a subagent…","source":"extension","extension":"subagents"}]}}
 ```
+
+## Prompt suggestions
+
+`suggest_prompt` asks the session's current model what the user might send next, for example to
+show in an empty message box after `agent_settled`.
+
+```json
+{"id":"1","type":"suggest_prompt"}
+{"id":"1","type":"response","command":"suggest_prompt","success":true,"data":{"suggestion":"Yes, run the tests","usage":{"input":310,"output":9,"cacheRead":18200,"cacheWrite":0,"cacheWrite1h":null,"reasoning":null,"totalTokens":18519,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}}}}
+```
+
+`suggestion` is one line of at most 80 characters in the user's language, or `null` when nothing
+useful comes to mind, no exchange has finished yet, or the last turn failed or was stopped.
+`usage` has the shape of a message's `usage`, with `cost` in USD filled in when Tau knows the
+model's prices, and is `null` when no request finished. Session statistics do not include it.
+
+The request repeats the conversation, so it can reuse the provider's prompt cache, and it is
+billed like any other. It adds nothing to the session, runs no tools and sends no events.
+
+Other commands are served while it runs. A new prompt, another `suggest_prompt`, or replacing the
+conversation (`new_session`, `switch_session`, `fork`) cancels it, and it answers with
+`suggestion: null`. It fails while the agent is streaming and when the provider call fails.
 
 ## Framing
 

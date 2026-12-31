@@ -4207,3 +4207,84 @@ async def test_github_copilot_anthropic_sends_vision_header() -> None:
         )
 
     assert requests[0].headers["Copilot-Vision-Request"] == "true"
+
+
+@pytest.mark.anyio
+async def test_openai_codex_provider_surfaces_unauthorized_when_refresher_has_nothing() -> None:
+    requests = 0
+    rejected: list[OpenAICodexCredentials] = []
+
+    async def credentials() -> OpenAICodexCredentials:
+        return OpenAICodexCredentials(access_token="env-token", account_id="account-1")
+
+    async def refresher(failed: OpenAICodexCredentials) -> OpenAICodexCredentials | None:
+        rejected.append(failed)
+        return None
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return httpx.Response(401, json={"error": {"code": "token_expired"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICodexProvider(
+            OpenAICodexConfig(
+                credential_resolver=credentials,
+                credential_refresher=refresher,
+                base_url="https://chatgpt.test/backend-api",
+                provider_name="openai-codex",
+                max_retries=3,
+            ),
+            client=client,
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="gpt-5.5",
+                system="You are Tau.",
+                messages=[UserMessage(content="Say ok")],
+                tools=[],
+            )
+        )
+
+    assert requests == 1
+    assert rejected == [OpenAICodexCredentials(access_token="env-token", account_id="account-1")]
+    assert isinstance(events[-1], AssistantErrorEvent)
+    assert events[-1].error.error_message == (
+        "openai-codex request failed with status 401 for model gpt-5.5: token_expired"
+    )
+
+
+@pytest.mark.anyio
+async def test_openai_codex_provider_refreshes_model_catalog_after_unauthorized() -> None:
+    tokens: list[str] = []
+    refreshes = 0
+
+    async def credentials() -> OpenAICodexCredentials:
+        return OpenAICodexCredentials(access_token="old-token", account_id="account-1")
+
+    async def refresher(failed: OpenAICodexCredentials) -> OpenAICodexCredentials | None:
+        nonlocal refreshes
+        refreshes += 1
+        assert failed.access_token == "old-token"
+        return OpenAICodexCredentials(access_token="new-token", account_id="account-1")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        tokens.append(request.headers["authorization"])
+        if request.headers["authorization"] == "Bearer old-token":
+            return httpx.Response(401, json={"error": {"code": "token_expired"}})
+        return httpx.Response(200, json={"models": [{"slug": "gpt-5.5", "visibility": "list"}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICodexProvider(
+            OpenAICodexConfig(
+                credential_resolver=credentials,
+                credential_refresher=refresher,
+                base_url="https://chatgpt.test/backend-api",
+            ),
+            client=client,
+        )
+        catalog = await provider.discover_models()
+
+    assert [model.id for model in catalog.models] == ["gpt-5.5"]
+    assert refreshes == 1
+    assert tokens == ["Bearer old-token", "Bearer new-token"]
