@@ -330,6 +330,29 @@ async def test_edit_tool_applies_multiple_exact_replacements(tmp_path: Path) -> 
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("old", "new", "hunk"),
+    [
+        ("old", "new", "-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n"),
+        ("old", "new\n", "-old\n\\ No newline at end of file\n+new\n"),
+        ("old\n", "new", "-old\n+new\n\\ No newline at end of file\n"),
+        ("old\n", "new\n", "-old\n+new\n"),
+    ],
+)
+async def test_edit_tool_patch_final_newline(tmp_path: Path, old: str, new: str, hunk: str) -> None:
+    path = tmp_path / "file.txt"
+    path.write_text(old)
+    tool = create_edit_tool(cwd=tmp_path)
+    result = await tool.execute(
+        "test-call",
+        {"path": "file.txt", "edits": [{"oldText": old, "newText": new}]},
+    )
+    assert path.read_text() == new
+    assert result.details is not None
+    assert result.details["patch"] == f"--- {path}\n+++ {path}\n@@ -1 +1 @@\n{hunk}"
+
+
+@pytest.mark.anyio
 async def test_edit_tool_rolls_back_when_any_edit_fails(tmp_path: Path) -> None:
     path = tmp_path / "file.txt"
     original = "alpha\nbeta\ngamma\n"

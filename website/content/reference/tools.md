@@ -96,6 +96,7 @@ Each `oldText` must be non-empty, match exactly (whitespace included), appear
 anything is written — if any fails, the file is left unchanged. Line endings are
 normalized for matching and the original dominant ending is restored. Successful
 results include a diff, a unified patch, and the first changed line number.
+The patch marks a missing final newline with `\ No newline at end of file`.
 
 ## `bash`
 
