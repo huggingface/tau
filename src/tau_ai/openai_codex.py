@@ -263,7 +263,6 @@ class OpenAICodexProvider:
             retry_credentials: OpenAICodexCredentials | None = None
             while True:
                 emitted_content = False
-                emitted_thinking = False
                 try:
                     if retry_credentials is not None:
                         credentials = retry_credentials
@@ -338,22 +337,21 @@ class OpenAICodexProvider:
                         ):
                             if isinstance(
                                 event,
-                                ProviderTextDeltaEvent | ProviderToolCallEvent,
+                                ProviderTextDeltaEvent
+                                | ProviderThinkingDeltaEvent
+                                | ProviderToolCallEvent,
                             ):
                                 emitted_content = True
-                            elif isinstance(event, ProviderThinkingDeltaEvent):
-                                emitted_thinking = True
                             if (
                                 isinstance(event, ProviderErrorEvent)
                                 and not emitted_content
-                                and not emitted_thinking
                                 and self._should_retry(attempt)
                                 and _retryable_stream_error_event(event)
                             ):
                                 stream_error = _stream_error_event_data(event)
                                 break
                             if isinstance(event, ProviderErrorEvent):
-                                event = with_attempts(event, attempt + 1)
+                                event = with_attempts(event, attempt + 1 + auth_retries)
                             yield event
                         if stream_error is None:
                             return
@@ -396,7 +394,7 @@ class OpenAICodexProvider:
                     yield provider_exception_error_event(
                         provider_name=self._config.provider_name,
                         exc=exc,
-                        attempts=attempt + 1,
+                        attempts=attempt + 1 + auth_retries,
                         model=model,
                     )
                     return
@@ -404,7 +402,7 @@ class OpenAICodexProvider:
                     yield provider_exception_error_event(
                         provider_name=self._config.provider_name,
                         exc=exc,
-                        attempts=attempt + 1,
+                        attempts=attempt + 1 + auth_retries,
                         model=model,
                     )
                     return
@@ -618,7 +616,9 @@ async def _codex_provider_events(
     finish_reason: str | None = None
     usage: Usage | None = None
 
+    event_count = 0
     async for event in _iter_sse_objects(response):
+        event_count += 1
         if signal is not None and signal.is_cancelled():
             return
         event_type = event.get("type")
@@ -753,6 +753,11 @@ async def _codex_provider_events(
             finish_reason = _finish_reason_from_response(event)
             usage = _usage_from_response(event) or usage
             break
+    else:
+        # EOF (including a bare [DONE]) does not commit a Responses turn.
+        raise httpx.RemoteProtocolError(
+            f"Codex stream ended without a terminal event (events received: {event_count})"
+        )
 
     content = assistant_content("".join(content_parts), tool_calls)
     if thinking_parts:
