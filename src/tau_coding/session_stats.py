@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 
-from tau_agent.messages import AssistantMessage, CustomMessage, UserMessage
+from tau_agent.messages import AssistantMessage, CustomMessage, Usage, UsageCost, UserMessage
 from tau_agent.session import BranchSummaryEntry, CompactionEntry, MessageEntry, ModelChangeEntry
 from tau_agent.session.entries import CustomMessageEntry, SessionEntry
 
@@ -178,6 +179,27 @@ def calculate_session_stats(
         timed_first_output_count=timed_first_output_count,
         estimated_cost=(estimated_cost if has_billable_usage and has_complete_pricing else None),
     )
+
+
+def usage_cost(usage: Usage, rates: Mapping[str, float]) -> UsageCost:
+    """Price one response's usage, split the way ``Usage.cost`` reports it."""
+    price = partial(
+        _response_cost,
+        input_tokens=0,
+        output_tokens=0,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+        cache_write_1h_tokens=usage.cache_write_1h or 0,
+        rates=rates,
+    )
+    cost = UsageCost(
+        input=price(input_tokens=usage.input),
+        output=price(output_tokens=usage.output),
+        cache_read=price(cache_read_tokens=usage.cache_read),
+        cache_write=price(cache_write_tokens=usage.cache_write),
+    )
+    cost.total = cost.input + cost.output + cost.cache_read + cost.cache_write
+    return cost
 
 
 def _response_cost(

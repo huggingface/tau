@@ -33,6 +33,7 @@ from tau_coding.session import (
     CodingSession,
     ManualCompactionResult,
     ModelChoice,
+    PromptSuggestion,
     TerminalCommandResult,
 )
 from tau_coding.session_manager import SessionManager
@@ -166,6 +167,8 @@ class RpcSession(Protocol):
 
     async def set_session_name(self, name: str) -> str: ...
 
+    async def suggest_prompt(self) -> PromptSuggestion: ...
+
     async def set_extensions_enabled(self, changes: Mapping[str, bool]) -> CodingReloadSummary: ...
 
     async def emit_pending_session_start(self) -> None: ...
@@ -191,6 +194,7 @@ class RpcServer:
         # Prompts between the command and their first event: the session is
         # not running yet, but an extension turn must not start beside them.
         self._prompts_starting = 0
+        self._suggestion: anyio.CancelScope | None = None
         self._closing = False
 
     async def run(self) -> None:
@@ -234,6 +238,7 @@ class RpcServer:
             if runtime is not None:
                 runtime.set_turn_requested_callback(None)
                 runtime.set_host_event_listener(None)
+            self._cancel_suggestion()
             if self._active_prompt_tasks:
                 self._session.cancel()
         await self._session.aclose()
@@ -261,6 +266,7 @@ class RpcServer:
                     raise ValueError(
                         "Agent is already streaming; set streamingBehavior to steer or followUp"
                     )
+                self._cancel_suggestion()
                 stream = self._session.prompt(message, streaming_behavior=behavior)
                 self._prompts_starting += 1
                 try:
@@ -409,6 +415,7 @@ class RpcServer:
             if command_type == "abort_bash":
                 raise ValueError("abort_bash is not supported by Tau yet")
             if command_type == "new_session":
+                self._cancel_suggestion()
                 await self._session.new_session()
                 await self._response(request_id, command_type, {"cancelled": False})
                 return
@@ -417,6 +424,7 @@ class RpcServer:
                 if not isinstance(session_ref, str):
                     raise ValueError("switch_session requires sessionPath")
                 session_id = _resolve_session_id(self._session, session_ref)
+                self._cancel_suggestion()
                 await self._session.resume(session_id)
                 await self._response(request_id, command_type, {"cancelled": False})
                 return
@@ -500,6 +508,13 @@ class RpcServer:
                 await self._session.set_session_name(_required_string(command, "name"))
                 await self._response(request_id, command_type)
                 return
+            if command_type == "suggest_prompt":
+                if self._active_prompt_tasks or self._prompts_starting or self._session.is_running:
+                    raise ValueError("Cannot suggest a prompt while the agent is streaming")
+                self._cancel_suggestion()
+                self._suggestion = anyio.CancelScope()
+                tasks.start_soon(self._suggest_prompt, request_id, self._suggestion)
+                return
             if command_type == "fork":
                 entry_id = _required_string(command, "entryId")
                 entries = await self._session.session_entries()
@@ -513,6 +528,7 @@ class RpcServer:
                     ),
                     "",
                 )
+                self._cancel_suggestion()
                 await self._session.branch_to_entry(entry_id)
                 await self._response(
                     request_id,
@@ -581,6 +597,31 @@ class RpcServer:
         except Exception as exc:
             await self._error(request_id, command_type, str(exc))
 
+    def _cancel_suggestion(self) -> None:
+        if self._suggestion is not None:
+            self._suggestion.cancel()
+            self._suggestion = None
+
+    async def _suggest_prompt(self, request_id: object, scope: anyio.CancelScope) -> None:
+        """Answer one `suggest_prompt` beside the command loop; null when cancelled."""
+        suggestion = PromptSuggestion()
+        error: str | None = None
+        try:
+            with scope:
+                suggestion = await self._session.suggest_prompt()
+        except Exception as exc:
+            error = str(exc)
+        if self._suggestion is scope:
+            self._suggestion = None
+        if error is not None and not scope.cancel_called:
+            await self._error(request_id, "suggest_prompt", error)
+            return
+        await self._response(
+            request_id,
+            "suggest_prompt",
+            {"suggestion": suggestion.text, "usage": suggestion.usage},
+        )
+
     def _write_extension_event(
         self, extension: str, event: str, data: dict[str, JSONValue]
     ) -> None:
@@ -611,6 +652,7 @@ class RpcServer:
             # A run started meanwhile; let it (or the drain after it) read it.
             self._session.queue_follow_up_message(content, custom_type=custom_type, details=details)
             return
+        self._cancel_suggestion()
         self._active_prompt_tasks += 1
         started = False
         try:
@@ -639,6 +681,7 @@ class RpcServer:
         stream = self._session.continue_queued()
         if stream is None:
             return
+        self._cancel_suggestion()
         self._active_prompt_tasks += 1
         started = False
         try:

@@ -24,6 +24,9 @@ User-facing documentation lives in `website/content/` and is published at
   later phases use it.
 - `adr/` — architecture decision records.
 - `catalog-model-safety.md` — checklist for adding providers and models to the built-in catalog safely.
+- `oauth-refresh-on-unauthorized.md` — why Codex refreshes its OAuth token
+  after a 401, and the lock that keeps processes sharing `credentials.json`
+  from spending one refresh token twice.
 - `provider-error-messages.md` — why every final provider error names its
   exception type, HTTP status, or stream code instead of a bare "Error".
 - `google-stream-completion.md` — why native Google streams require an explicit

@@ -76,6 +76,9 @@ class OpenAICodexCredentials:
 
 
 type OpenAICodexCredentialResolver = Callable[[], Awaitable[OpenAICodexCredentials]]
+type OpenAICodexCredentialRefresher = Callable[
+    [OpenAICodexCredentials], Awaitable[OpenAICodexCredentials | None]
+]
 type OpenAICodexClientVersionResolver = Callable[[], Awaitable[str]]
 
 
@@ -84,6 +87,12 @@ class OpenAICodexConfig:
     """Configuration for the OpenAI Codex subscription Responses endpoint."""
 
     credential_resolver: OpenAICodexCredentialResolver
+    # Called after an HTTP 401 with the credentials the server rejected. It
+    # returns credentials to retry with, or ``None`` when nothing can be
+    # refreshed and the 401 should surface as is. A request retries this way
+    # at most once. The server can revoke a session before its stored expiry,
+    # so a 401 is the only reliable signal that the access token is dead.
+    credential_refresher: OpenAICodexCredentialRefresher | None = None
     base_url: str = DEFAULT_OPENAI_CODEX_BASE_URL
     headers: Mapping[str, str] | None = None
     timeout_seconds: float = DEFAULT_OPENAI_COMPATIBLE_TIMEOUT_SECONDS
@@ -151,6 +160,26 @@ class OpenAICodexProvider:
     async def _fetch_model_catalog(self) -> object:
         client = self._get_client()
         credentials = await self._config.credential_resolver()
+        client_version = (
+            await self._config.client_version_resolver()
+            if self._config.client_version_resolver is not None
+            else self._config.client_version
+        )
+        response = await self._get_model_catalog(client, credentials, client_version)
+        if response.status_code == 401:
+            refreshed = await self._refresh_rejected_credentials(credentials)
+            if refreshed is not None:
+                credentials = refreshed
+                response = await self._get_model_catalog(client, credentials, client_version)
+        response.raise_for_status()
+        return response.json()
+
+    async def _get_model_catalog(
+        self,
+        client: httpx.AsyncClient,
+        credentials: OpenAICodexCredentials,
+        client_version: str,
+    ) -> httpx.Response:
         self._account_id = credentials.account_id
         headers = _build_codex_headers(
             self._config.headers,
@@ -160,19 +189,20 @@ class OpenAICodexProvider:
         )
         headers["accept"] = "application/json"
         headers.pop("content-type", None)
-        client_version = (
-            await self._config.client_version_resolver()
-            if self._config.client_version_resolver is not None
-            else self._config.client_version
-        )
-        response = await client.get(
+        return await client.get(
             _resolve_codex_models_url(self._config.base_url),
             params={"client_version": client_version},
             headers=headers,
             timeout=self._config.model_catalog_timeout_seconds,
         )
-        response.raise_for_status()
-        return response.json()
+
+    async def _refresh_rejected_credentials(
+        self,
+        rejected: OpenAICodexCredentials,
+    ) -> OpenAICodexCredentials | None:
+        if self._config.credential_refresher is None:
+            return None
+        return await self._config.credential_refresher(rejected)
 
     def stream_response(
         self,
@@ -225,11 +255,21 @@ class OpenAICodexProvider:
             url = _resolve_codex_url(self._config.base_url)
 
             attempt = 0
+            # A 401 gets one credential refresh and one retry per request.
+            # The refresh does not spend the transient-retry budget, and a
+            # second 401 surfaces as an error rather than looping.
+            unauthorized_refreshed = False
+            auth_retries = 0
+            retry_credentials: OpenAICodexCredentials | None = None
             while True:
                 emitted_content = False
                 emitted_thinking = False
                 try:
-                    credentials = await self._config.credential_resolver()
+                    if retry_credentials is not None:
+                        credentials = retry_credentials
+                        retry_credentials = None
+                    else:
+                        credentials = await self._config.credential_resolver()
                     headers = _build_codex_headers(
                         self._config.headers,
                         access_token=credentials.access_token,
@@ -246,6 +286,17 @@ class OpenAICodexProvider:
                         if response.status_code >= 400:
                             body = await response.aread()
                             body_text = body.decode(errors="replace")
+                            if response.status_code == 401 and not unauthorized_refreshed:
+                                # Set only once the refresher returns: if it
+                                # hits a transport error, the bounded network
+                                # retry below may reach this point again.
+                                retry_credentials = await self._refresh_rejected_credentials(
+                                    credentials
+                                )
+                                unauthorized_refreshed = True
+                                if retry_credentials is not None:
+                                    auth_retries += 1
+                                    continue
                             if self._should_retry(
                                 attempt,
                                 status_code=response.status_code,
@@ -273,7 +324,7 @@ class OpenAICodexProvider:
                                 provider_name=self._config.provider_name,
                                 status_code=response.status_code,
                                 body=body_text,
-                                attempts=attempt + 1,
+                                attempts=attempt + 1 + auth_retries,
                                 model=model,
                             )
                             return

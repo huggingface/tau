@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from asyncio import AbstractEventLoop, get_running_loop
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from inspect import isawaitable
 from os import environ
@@ -23,6 +24,7 @@ from tau_ai.openai_codex import (
 )
 from tau_ai.openai_compatible import OpenAICompatibleProvider
 from tau_coding.codex_version import CodexClientVersionResolver
+from tau_coding.credential_lock import credential_refresh_lock
 from tau_coding.credentials import FileCredentialStore, OAuthCredential
 from tau_coding.extensions.providers import (
     CredentialReader,
@@ -38,6 +40,7 @@ from tau_coding.extensions.providers import (
     resolve_provider_auth,
 )
 from tau_coding.oauth import (
+    OAuthError,
     account_id_from_access_token,
     oauth_credential_is_expired,
     refresh_openai_codex_token,
@@ -272,12 +275,14 @@ def create_model_provider(
             )
         return AnthropicProvider(config)
     if isinstance(provider, OpenAICodexProviderConfig):
+        codex_credentials = OpenAICodexCredentialResolver(
+            provider,
+            credential_store=credentials,
+        )
         return OpenAICodexProvider(
             OpenAICodexConfig(
-                credential_resolver=OpenAICodexCredentialResolver(
-                    provider,
-                    credential_store=credentials,
-                ),
+                credential_resolver=codex_credentials,
+                credential_refresher=codex_credentials.refresh_rejected,
                 base_url=provider.base_url,
                 provider_name=provider.name,
                 headers=provider.headers,
@@ -408,12 +413,7 @@ class OpenAICodexCredentialResolver:
             credential = self._credential_store.get_oauth(credential_name)
             if credential is not None:
                 credential = await self._refresh_if_needed(credential_name, credential)
-                if credential.account_id is None:
-                    raise RuntimeError("OpenAI Codex OAuth credential is missing account_id")
-                return OpenAICodexCredentials(
-                    access_token=credential.access,
-                    account_id=credential.account_id,
-                )
+                return self._codex_credentials(credential)
 
         access_token = environ.get(self._provider.api_key_env)
         if access_token:
@@ -427,6 +427,35 @@ class OpenAICodexCredentialResolver:
         credential_hint = f"Run /login {self._provider.name}."
         raise RuntimeError(f"Missing OpenAI Codex OAuth credentials. {credential_hint}")
 
+    async def refresh_rejected(
+        self,
+        rejected: OpenAICodexCredentials,
+    ) -> OpenAICodexCredentials | None:
+        """Return credentials to retry with after the server rejected ``rejected``.
+
+        OpenAI can end a ChatGPT session on its side before the stored expiry,
+        so a 401 is the only signal that the access token is dead. The refresh
+        token usually survives, so refresh now instead of waiting for expiry.
+
+        If the store already holds a different access token, another task or
+        process refreshed (or the user logged in again) while this request was
+        in flight: retry with that token and leave the refresh token unspent.
+        Returns ``None`` when the rejected token did not come from the store
+        (an environment token), since there is nothing to refresh.
+        """
+        credential_name = self._provider.credential_name
+        if not credential_name or self._credential_store.get_oauth(credential_name) is None:
+            return None
+        async with _credential_refresh_guard(self._credential_store, credential_name):
+            stored = self._credential_store.get_oauth(credential_name)
+            if stored is None:
+                return None
+            if stored.access != rejected.access_token:
+                return self._codex_credentials(stored)
+            refreshed = await self._refresh(stored)
+            self._credential_store.set_oauth(credential_name, refreshed)
+        return self._codex_credentials(refreshed)
+
     async def _refresh_if_needed(
         self,
         credential_name: str,
@@ -434,14 +463,33 @@ class OpenAICodexCredentialResolver:
     ) -> OAuthCredential:
         if not oauth_credential_is_expired(credential):
             return credential
-        async with _refresh_lock(credential_name):
+        async with _credential_refresh_guard(self._credential_store, credential_name):
             stored = self._credential_store.get_oauth(credential_name) or credential
             if not oauth_credential_is_expired(stored):
                 return stored
-            refreshed = await refresh_openai_codex_token(stored.refresh)
+            refreshed = await self._refresh(stored)
             if refreshed != stored:
                 self._credential_store.set_oauth(credential_name, refreshed)
         return refreshed
+
+    async def _refresh(self, credential: OAuthCredential) -> OAuthCredential:
+        try:
+            return await refresh_openai_codex_token(credential.refresh)
+        except OAuthError as exc:
+            # A rejected refresh token (revoked, or already spent elsewhere)
+            # cannot recover on its own; only a new login can.
+            raise OAuthError(
+                f"OpenAI Codex login expired and could not be refreshed ({exc}). "
+                f"Run /login {self._provider.name} to sign in again."
+            ) from exc
+
+    def _codex_credentials(self, credential: OAuthCredential) -> OpenAICodexCredentials:
+        if credential.account_id is None:
+            raise RuntimeError("OpenAI Codex OAuth credential is missing account_id")
+        return OpenAICodexCredentials(
+            access_token=credential.access,
+            account_id=credential.account_id,
+        )
 
 
 _REFRESH_LOCKS: MutableMapping[AbstractEventLoop, dict[str, asyncio.Lock]] = WeakKeyDictionary()
@@ -472,6 +520,23 @@ def _refresh_lock(credential_name: str) -> asyncio.Lock:
     return lock
 
 
+@asynccontextmanager
+async def _credential_refresh_guard(
+    credential_store: FileCredentialStore,
+    credential_name: str,
+) -> AsyncIterator[None]:
+    """Serialize refreshes of one credential across tasks and processes.
+
+    The ``asyncio`` lock orders this process's tasks first, so only one of
+    them polls the file lock. The file lock then orders the processes that
+    share ``credentials.json`` (tlon runs one Tau per chat). Callers re-read
+    the store inside the guard: whoever waited sees the rotated credential and
+    skips its own refresh.
+    """
+    async with _refresh_lock(credential_name), credential_refresh_lock(credential_store.path):
+        yield
+
+
 def _oauth_credential(
     provider: ProviderConfig,
     credential_store: FileCredentialStore,
@@ -498,7 +563,7 @@ class OAuthRuntimeCredentialResolver:
         if credential_name is None:
             raise RuntimeError(f"Provider {self._provider.name} has no credential name")
         oauth_provider = _required_oauth_provider(self._provider.name)
-        async with _refresh_lock(credential_name):
+        async with _credential_refresh_guard(self._credential_store, credential_name):
             # Read inside the lock: a task that waited here while another
             # refreshed sees the rotated credential and skips its own refresh.
             credential = self._credential_store.get_oauth(credential_name)
