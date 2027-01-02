@@ -9,6 +9,9 @@ minutes.
 
 ## 1. Install Tau
 
+Already have `tau-ai`? Follow the [migration steps](#moving-from-tau-ai) before
+running the installer. Both packages provide the `tau` command.
+
 Tau is a Python tool requiring Python 3.12 or newer. Its installer uses
 [`uv`](https://docs.astral.sh/uv/) to create an isolated environment and installs
 `uv` first when it is not already available.
@@ -37,8 +40,27 @@ tau --version
 ```
 
 > [!TIP] Already have a package manager?
-> Install Tau directly with `uv tool install tau-ai`, `pipx install tau-ai`, or
-> `python -m pip install tau-ai`.
+> For Tau 0.5.0 and later, install directly with `uv tool install tau`,
+> `pipx install tau`, or `python -m pip install tau`.
+
+### Moving from tau-ai
+
+Starting with 0.5.0, the PyPI package is `tau`. `tau update` does not switch
+package names. Check that [PyPI lists Tau 0.5.0 or later](https://pypi.org/project/tau/)
+before removing your old install. If `uv` reports that the `tau` executable
+already exists, don't use `--force`. Remove `tau-ai` first with the same manager
+and environment as the original installation:
+
+| Installer | Remove the old package | Install the new package |
+| --- | --- | --- |
+| uv tool | `uv tool uninstall tau-ai` | `uv tool install tau` |
+| pipx | `pipx uninstall tau-ai` | `pipx install tau` |
+| pip | `python -m pip uninstall tau-ai` | `python -m pip install tau` |
+| uv pip | `uv pip uninstall tau-ai` | `uv pip install tau` |
+
+Run `tau --version` to confirm. Your settings, extensions and sessions stay
+in `~/.tau` (or `TAU_HOME`), and Python imports are unchanged. If you use
+Conda or Pixi, keep using the `tau-ai` package from conda-forge instead.
 
 ### Upgrade Tau
 

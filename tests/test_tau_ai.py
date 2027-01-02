@@ -1,6 +1,6 @@
 import ssl
 from collections.abc import AsyncIterator, Mapping
-from json import loads
+from json import dumps, loads
 
 import httpx
 import pytest
@@ -345,6 +345,59 @@ async def test_openai_compatible_provider_observer_failure_keeps_completed_respo
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        ({"error": {"message": "Disconnected"}}, "Disconnected"),
+        ({"error": "Connection lost"}, "Connection lost"),
+        (
+            {"error": {"message": "Failed"}, "choices": [{"finish_reason": "error"}]},
+            "Failed",
+        ),
+        ({"choices": [{"finish_reason": "error", "delta": {}}]}, "Provider stream error"),
+        ({"choices": [{"error": {"message": "Unavailable"}}]}, "Unavailable"),
+    ],
+)
+async def test_chat_stream_error_discards_pending_tools(
+    failure: dict[str, object], expected: str
+) -> None:
+    call = {"index": 0, "id": "call-1", "function": {"name": "read", "arguments": "{}"}}
+    delta = {"content": "Partial", "tool_calls": [call]}
+    first = {"choices": [{"delta": delta}], "error": None}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, text=f"data: {dumps(first)}\n\ndata: {dumps(failure)}\n\ndata: [DONE]\n\n"
+        )
+
+    messages = [UserMessage(content="go")]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            OpenAICompatibleConfig(api_key="test", base_url="https://example.test/v1"),
+            client=client,
+        )
+        events = await _collect(
+            run_agent_loop(
+                provider=provider,
+                model="test",
+                system="",
+                messages=messages,
+                tools=[_provider_tool("read", "Read", {})],
+                max_turns=1,
+            )
+        )
+
+    assert not any(event.type == "tool_execution_start" for event in events)
+    assert len(messages) == 2
+    reply = messages[-1]
+    assert isinstance(reply, AssistantMessage)
+    assert reply.stop_reason == "error"
+    assert reply.error_message == expected
+    assert reply.text == "Partial"
+    assert not reply.tool_calls
+
+
+@pytest.mark.anyio
 async def test_openai_compatible_provider_does_not_retry_after_partial_output() -> None:
     requests: list[httpx.Request] = []
 
@@ -614,6 +667,159 @@ async def test_openai_compatible_provider_includes_openrouter_provider_routing()
         )
 
     assert loads(requests[0].content)["provider"] == {"ignore": ["Nebius"]}
+
+
+@pytest.mark.anyio
+async def test_openrouter_provider_records_selected_backend_from_metadata_only_chunk() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            text=(
+                'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+                "data: "
+                + dumps(
+                    {
+                        "choices": [],
+                        "openrouter_metadata": {
+                            "attempts": [{"provider": "failed-provider", "selected": True}],
+                            "endpoints": {
+                                "available": [
+                                    {"provider": "candidate-provider", "selected": False},
+                                    {"provider": "  Fireworks  ", "selected": True},
+                                ]
+                            },
+                        },
+                    }
+                )
+                + "\n\ndata: [DONE]\n\n"
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            OpenAICompatibleConfig(
+                api_key="test-key",
+                base_url="https://openrouter.ai/api/v1",
+                provider_name="openrouter",
+                headers={
+                    "X-OpenRouter-Metadata": "enabled",
+                    "x-openrouter-metadata": "disabled",
+                },
+            ),
+            client=client,
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="openai/gpt-4.1",
+                system="You are Tau.",
+                messages=[UserMessage(content="Say ok")],
+                tools=[],
+            )
+        )
+
+    assert requests[0].headers.get_list("x-openrouter-metadata") == ["enabled"]
+    assert isinstance(events[-1], AssistantDoneEvent)
+    assert events[-1].message.provider == "openrouter"
+    assert events[-1].message.response_provider == "Fireworks"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        None,
+        {"endpoints": {"available": [{"provider": "candidate", "selected": False}]}},
+        {"endpoints": {"available": [{"provider": "  ", "selected": True}]}},
+        {
+            "endpoints": {
+                "available": [
+                    {"provider": "Fireworks", "selected": True},
+                    {"provider": "Together", "selected": True},
+                ]
+            }
+        },
+    ],
+    ids=["missing", "candidate-only", "blank", "ambiguous"],
+)
+async def test_openrouter_provider_omits_unclear_backend(metadata: object) -> None:
+    chunk = {
+        "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+        "openrouter_metadata": metadata,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            text=f"data: {dumps(chunk)}\n\ndata: [DONE]\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            OpenAICompatibleConfig(
+                api_key="test-key",
+                base_url="https://openrouter.ai/api/v1",
+                provider_name="openrouter",
+            ),
+            client=client,
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="openai/gpt-4.1",
+                system="You are Tau.",
+                messages=[UserMessage(content="Say ok")],
+                tools=[],
+            )
+        )
+
+    assert isinstance(events[-1], AssistantDoneEvent)
+    assert events[-1].message.response_provider is None
+
+
+@pytest.mark.anyio
+async def test_non_openrouter_provider_ignores_openrouter_metadata() -> None:
+    requests: list[httpx.Request] = []
+    chunk = {
+        "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+        "openrouter_metadata": {
+            "endpoints": {"available": [{"provider": "Fireworks", "selected": True}]}
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            text=f"data: {dumps(chunk)}\n\ndata: [DONE]\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            OpenAICompatibleConfig(
+                api_key="test-key",
+                base_url="https://example.test/v1",
+                provider_name="custom",
+            ),
+            client=client,
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="test-model",
+                system="You are Tau.",
+                messages=[UserMessage(content="Say ok")],
+                tools=[],
+            )
+        )
+
+    assert "x-openrouter-metadata" not in requests[0].headers
+    assert isinstance(events[-1], AssistantDoneEvent)
+    assert events[-1].message.response_provider is None
 
 
 @pytest.mark.anyio
@@ -1206,6 +1412,7 @@ async def test_openai_compatible_provider_streams_tool_calls() -> None:
 @pytest.mark.anyio
 async def test_openai_compatible_provider_reports_resolved_response_provider() -> None:
     attempts = 0
+    observed_headers: list[Mapping[str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal attempts
@@ -1240,6 +1447,7 @@ async def test_openai_compatible_provider_reports_resolved_response_provider() -
             ),
             client=client,
         )
+        provider.set_response_headers_observer(observed_headers.append)
         events = await _collect(
             provider.stream_response(
                 model="test-model",
@@ -1250,6 +1458,8 @@ async def test_openai_compatible_provider_reports_resolved_response_provider() -
         )
 
     assert attempts == 2
+    assert len(observed_headers) == 1
+    assert observed_headers[0]["x-inference-provider"] == "provider-after-failover"
     assert isinstance(events[0], AssistantStartEvent)
     assert events[0].partial.response_provider == "provider-after-failover"
     assert isinstance(events[-1], AssistantDoneEvent)
@@ -1383,6 +1593,7 @@ async def test_openai_compatible_provider_does_not_retry_non_transient_status() 
         "status_code": 400,
         "body": '{"error":{"message":"The selected model is unavailable."}}',
         "attempts": 1,
+        "error_type": "http_status",
     }
 
 
@@ -1419,6 +1630,7 @@ async def test_openai_compatible_provider_includes_plain_http_error_body_in_mess
         "status_code": 400,
         "body": "bad request details",
         "attempts": 1,
+        "error_type": "http_status",
     }
 
 
@@ -1606,6 +1818,7 @@ async def test_openai_codex_provider_includes_http_error_detail_in_message() -> 
         "status_code": 400,
         "body": '{"error":{"message":"The requested model does not exist."}}',
         "attempts": 1,
+        "error_type": "http_status",
     }
 
 
@@ -1645,6 +1858,7 @@ async def test_openai_codex_provider_includes_plain_http_error_body_in_message()
         "status_code": 400,
         "body": "bad request details",
         "attempts": 1,
+        "error_type": "http_status",
     }
 
 
@@ -1694,9 +1908,13 @@ async def test_openai_codex_provider_surfaces_nested_stream_error_message() -> N
 
     assert isinstance(events[-1], AssistantErrorEvent)
     assert events[-1].error.error_message == (
+        "openai-codex stream error (server_is_overloaded): "
         "Our servers are currently overloaded. Please try again later."
     )
     assert events[-1].error.diagnostics[0].details == {
+        "error_type": "stream_error",
+        "error_code": "server_is_overloaded",
+        "attempts": 1,
         "event": {
             "type": "error",
             "error": {
@@ -1706,7 +1924,7 @@ async def test_openai_codex_provider_surfaces_nested_stream_error_message() -> N
                 "param": None,
             },
             "sequence_number": 2,
-        }
+        },
     }
 
 
@@ -1849,8 +2067,11 @@ async def test_openai_codex_provider_surfaces_stream_error_after_retry_exhaustio
     assert len(requests) == 2
     assert isinstance(events[-1], AssistantErrorEvent)
     assert events[-1].error.error_message == (
-        "Our servers are currently overloaded. Please try again later."
+        "openai-codex stream error (server_is_overloaded): "
+        "Our servers are currently overloaded. Please try again later. (after 2 attempts)"
     )
+    assert events[-1].error.diagnostics[0].details is not None
+    assert events[-1].error.diagnostics[0].details["attempts"] == 2
 
 
 @pytest.mark.anyio
@@ -1895,7 +2116,9 @@ async def test_openai_codex_provider_does_not_retry_non_transient_stream_error()
 
     assert len(requests) == 1
     assert isinstance(events[-1], AssistantErrorEvent)
-    assert events[-1].error.error_message == "Invalid API key."
+    assert events[-1].error.error_message == (
+        "openai-codex stream error (invalid_api_key): Invalid API key."
+    )
 
 
 @pytest.mark.anyio
@@ -2762,8 +2985,12 @@ async def test_anthropic_provider_surfaces_stream_error_after_retry_exhaustion()
 
     assert len(requests) == 3
     assert isinstance(events[-1], AssistantErrorEvent)
-    assert events[-1].error.error_message == "Overloaded"
+    assert events[-1].error.error_message == (
+        "Anthropic stream error (overloaded_error): Overloaded (after 3 attempts)"
+    )
     assert events[-1].error.diagnostics[0].details == {
+        "error_type": "stream_error",
+        "error_code": "overloaded_error",
         "event": error_event,
         "attempts": 3,
     }
@@ -2805,7 +3032,9 @@ async def test_anthropic_provider_does_not_retry_non_transient_stream_error() ->
 
     assert len(requests) == 1
     assert isinstance(events[-1], AssistantErrorEvent)
-    assert events[-1].error.error_message == "Invalid API key"
+    assert events[-1].error.error_message == (
+        "Anthropic stream error (authentication_error): Invalid API key"
+    )
 
 
 @pytest.mark.anyio
@@ -2847,7 +3076,7 @@ async def test_anthropic_provider_does_not_retry_stream_error_after_content() ->
     assert len(requests) == 1
     assert isinstance(events[-1], AssistantErrorEvent)
     assert events[-1].error.text == "partial"
-    assert events[-1].error.error_message == "Overloaded"
+    assert events[-1].error.error_message == "Anthropic stream error (overloaded_error): Overloaded"
 
 
 @pytest.mark.anyio
@@ -2938,6 +3167,7 @@ async def test_anthropic_provider_includes_http_error_detail_in_message() -> Non
         "status_code": 400,
         "body": '{"error":{"message":"model: invalid-model is not supported"}}',
         "attempts": 1,
+        "error_type": "http_status",
     }
 
 
@@ -3977,3 +4207,84 @@ async def test_github_copilot_anthropic_sends_vision_header() -> None:
         )
 
     assert requests[0].headers["Copilot-Vision-Request"] == "true"
+
+
+@pytest.mark.anyio
+async def test_openai_codex_provider_surfaces_unauthorized_when_refresher_has_nothing() -> None:
+    requests = 0
+    rejected: list[OpenAICodexCredentials] = []
+
+    async def credentials() -> OpenAICodexCredentials:
+        return OpenAICodexCredentials(access_token="env-token", account_id="account-1")
+
+    async def refresher(failed: OpenAICodexCredentials) -> OpenAICodexCredentials | None:
+        rejected.append(failed)
+        return None
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return httpx.Response(401, json={"error": {"code": "token_expired"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICodexProvider(
+            OpenAICodexConfig(
+                credential_resolver=credentials,
+                credential_refresher=refresher,
+                base_url="https://chatgpt.test/backend-api",
+                provider_name="openai-codex",
+                max_retries=3,
+            ),
+            client=client,
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="gpt-5.5",
+                system="You are Tau.",
+                messages=[UserMessage(content="Say ok")],
+                tools=[],
+            )
+        )
+
+    assert requests == 1
+    assert rejected == [OpenAICodexCredentials(access_token="env-token", account_id="account-1")]
+    assert isinstance(events[-1], AssistantErrorEvent)
+    assert events[-1].error.error_message == (
+        "openai-codex request failed with status 401 for model gpt-5.5: token_expired"
+    )
+
+
+@pytest.mark.anyio
+async def test_openai_codex_provider_refreshes_model_catalog_after_unauthorized() -> None:
+    tokens: list[str] = []
+    refreshes = 0
+
+    async def credentials() -> OpenAICodexCredentials:
+        return OpenAICodexCredentials(access_token="old-token", account_id="account-1")
+
+    async def refresher(failed: OpenAICodexCredentials) -> OpenAICodexCredentials | None:
+        nonlocal refreshes
+        refreshes += 1
+        assert failed.access_token == "old-token"
+        return OpenAICodexCredentials(access_token="new-token", account_id="account-1")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        tokens.append(request.headers["authorization"])
+        if request.headers["authorization"] == "Bearer old-token":
+            return httpx.Response(401, json={"error": {"code": "token_expired"}})
+        return httpx.Response(200, json={"models": [{"slug": "gpt-5.5", "visibility": "list"}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICodexProvider(
+            OpenAICodexConfig(
+                credential_resolver=credentials,
+                credential_refresher=refresher,
+                base_url="https://chatgpt.test/backend-api",
+            ),
+            client=client,
+        )
+        catalog = await provider.discover_models()
+
+    assert [model.id for model in catalog.models] == ["gpt-5.5"]
+    assert refreshes == 1
+    assert tokens == ["Bearer old-token", "Bearer new-token"]

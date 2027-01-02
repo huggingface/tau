@@ -11,6 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 from tau_agent.messages import AssistantMessage
+from tau_ai.provider_errors import assistant_error_text
 from tau_coding.paths import TauPaths
 
 
@@ -63,7 +64,7 @@ class AgentCallDiagnosticLogger:
         """Log a terminal assistant error message with safe diagnostic details."""
         entry = _base_entry(context, phase=phase, kind="assistant_error")
         error: dict[str, Any] = {
-            "message": message.error_message or "Error",
+            "message": assistant_error_text(message),
             "stop_reason": message.stop_reason,
         }
         provider = _provider_error_details(message)
@@ -125,6 +126,10 @@ def _provider_error_details(message: AssistantMessage) -> dict[str, Any]:
         attempts = diagnostic.details.get("attempts")
         if isinstance(attempts, int) and not isinstance(attempts, bool):
             details["attempts"] = attempts
+        for key in ("error_type", "error_code", "error"):
+            value = diagnostic.details.get(key)
+            if isinstance(value, str) and value:
+                details[key] = value
         event = diagnostic.details.get("event")
         if isinstance(event, dict):
             event_details = _safe_stream_event_details(event)

@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import partial
 from os import environ
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import anyio
 import typer
+from typer.core import TyperGroup
 
 from tau_agent.provider import ModelProvider
 from tau_agent.session import JsonlSessionStorage, SessionEntry, SessionStorage
+from tau_agent.types import JSONValue
 from tau_ai.env import (
     DEFAULT_OPENAI_COMPATIBLE_BASE_URL,
     DEFAULT_OPENAI_COMPATIBLE_MAX_RETRIES,
@@ -26,6 +30,15 @@ from tau_coding.commands import format_reload_summary
 from tau_coding.credentials import FileCredentialStore
 from tau_coding.extension_installer import ExtensionInstallError, install_extension
 from tau_coding.extensions import StderrUiBridge
+from tau_coding.extensions.builtins.subagents.settings import (
+    ENABLED_ENV as SUBAGENTS_ENABLED_ENV,
+)
+from tau_coding.extensions.builtins.subagents.settings import (
+    MAX_DEPTH_ENV as SUBAGENTS_MAX_DEPTH_ENV,
+)
+from tau_coding.extensions.settings import DISABLED_ENV as DISABLED_EXTENSIONS_ENV
+from tau_coding.extensions.settings import ENABLED_ENV as ENABLED_EXTENSIONS_ENV
+from tau_coding.extensions.settings import names_from_environment
 from tau_coding.models_dev_store import (
     ModelsDevRefreshError,
     ModelsDevRefreshResult,
@@ -48,7 +61,11 @@ from tau_coding.provider_config import (
     save_provider_settings,
     upsert_openai_compatible_provider,
 )
-from tau_coding.provider_runtime import ClosableModelProvider, create_model_provider
+from tau_coding.provider_runtime import (
+    ClosableModelProvider,
+    create_model_provider,
+    outbound_huggingface_inference_provider,
+)
 from tau_coding.rendering import PrintOutputMode, create_event_renderer
 from tau_coding.resources import TauResourcePaths
 from tau_coding.rpc import RpcServer
@@ -71,6 +88,7 @@ from tau_coding.thinking import THINKING_LEVELS, ThinkingLevel, normalize_thinki
 from tau_coding.tui import run_tui_app
 from tau_coding.update_check import (
     UpdateNotice,
+    cached_update_notice,
     startup_release_notes_notice,
     startup_update_notice,
 )
@@ -101,8 +119,26 @@ def _force_utf8_streams() -> None:
 
 _force_utf8_streams()
 
+
+class _TauGroup(TyperGroup):
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
+        # Commands share the positional-prompt argument. Recognize the narrow
+        # command-discovery form before Click stops parsing at the first word.
+        # Do not extract help tokens from literal prompts or after an explicit --.
+        if (
+            len(args) == 2
+            and args[0]
+            and not args[0].startswith("-")
+            and not any(char.isspace() for char in args[0])
+            and args[1] == "--help"
+        ):
+            args = ["--help"]
+        return super().parse_args(ctx, args)
+
+
 app = typer.Typer(
     name="tau",
+    cls=_TauGroup,
     help="Tau coding-agent harness.",
     epilog="""Commands:
 
@@ -358,6 +394,28 @@ def main(
             help="Disable extension directory discovery (explicit -e paths still load).",
         ),
     ] = False,
+    enable_extension: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--enable-extension",
+            metavar="NAME",
+            help=(
+                "Load an extension for this run even if settings.json turns it off "
+                "(repeatable; --disable-extension wins)."
+            ),
+        ),
+    ] = None,
+    disable_extension: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--disable-extension",
+            metavar="NAME",
+            help=(
+                "Leave an extension off for this run, built-ins included "
+                "(repeatable; explicit -e paths still load)."
+            ),
+        ),
+    ] = None,
     project_extensions: Annotated[
         bool,
         typer.Option(
@@ -365,6 +423,22 @@ def main(
             help="Also load trusted project .tau/extensions (additional code opt-in).",
         ),
     ] = False,
+    no_subagents: Annotated[
+        bool,
+        typer.Option(
+            "--no-subagents",
+            help="Turn off the built-in subagents (the `agent` tool) for this run.",
+        ),
+    ] = False,
+    subagents_depth: Annotated[
+        int | None,
+        typer.Option(
+            "--subagents-depth",
+            min=1,
+            max=3,
+            help="How many levels of subagents may nest below the main agent (1-3; default 2).",
+        ),
+    ] = None,
     approve: Annotated[
         bool,
         typer.Option("--approve", "-a", help="Trust protected project inputs for this run."),
@@ -432,6 +506,13 @@ def main(
             thinking_level_override = normalize_thinking_level(thinking)
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
+
+    # The subagents built-in reads these when it loads; setting them in the
+    # environment also carries the choice into its own subagent sessions.
+    if no_subagents:
+        environ[SUBAGENTS_ENABLED_ENV] = "0"
+    if subagents_depth is not None:
+        environ[SUBAGENTS_MAX_DEPTH_ENV] = str(subagents_depth)
 
     rpc_requested = mode is PrintOutputMode.rpc
     print_requested = print_mode or (mode is not None and not rpc_requested)
@@ -515,12 +596,25 @@ def main(
         raise typer.Exit()
 
     extension_paths = tuple(extension or ())
+    # Environment variables rather than parameters, so every run mode and the
+    # sessions it starts see the same lists.
+    for key, flagged in (
+        (ENABLED_EXTENSIONS_ENV, enable_extension),
+        (DISABLED_EXTENSIONS_ENV, disable_extension),
+    ):
+        if flagged:
+            names = names_from_environment(environ, key) | {
+                name.strip() for name in flagged if name.strip()
+            }
+            environ[key] = ",".join(sorted(names))
     custom_system_prompt = (
         _resolve_prompt_input(system_prompt, option="--system-prompt")
         if system_prompt is not None
         else None
     )
-    resolved_append_system_prompt = _resolve_append_system_prompts(append_system_prompt or ())
+    append_system_prompt_values = append_system_prompt or ()
+    resolved_append_system_prompt = _resolve_append_system_prompts(append_system_prompt_values)
+    append_system_prompt_paths = _existing_prompt_paths(append_system_prompt_values)
 
     if rpc_requested:
         if initial_prompt is not None:
@@ -551,7 +645,8 @@ def main(
         raise typer.Exit()
 
     if not print_requested:
-        notice = _startup_update_notice()
+        # A due PyPI check runs in the background once the TUI is up.
+        notice = _cached_startup_update_notice()
         try:
             tui_args = (
                 model,
@@ -569,9 +664,16 @@ def main(
                 resolved_append_system_prompt,
             )
             tui_runner = (
-                partial(run_openai_tui, thinking_level_override=thinking_level_override)
+                partial(
+                    run_openai_tui,
+                    append_system_prompt_paths=append_system_prompt_paths,
+                    thinking_level_override=thinking_level_override,
+                )
                 if thinking_level_override is not None
-                else run_openai_tui
+                else partial(
+                    run_openai_tui,
+                    append_system_prompt_paths=append_system_prompt_paths,
+                )
             )
             resumable_session_id = (
                 anyio.run(tui_runner, *tui_args)
@@ -629,6 +731,22 @@ def main(
         raise typer.Exit(1)
 
 
+def _require_interactive_terminal() -> None:
+    """Reject headless TUI startup before Textual can poll an EOF descriptor."""
+    try:
+        interactive = all(
+            stream is not None and stream.isatty() for stream in (sys.stdin, sys.stdout)
+        )
+    except (AttributeError, OSError, ValueError):
+        interactive = False
+    if not interactive:
+        raise RuntimeError(
+            "Interactive mode requires a terminal on stdin and stdout. "
+            "Use --print or --mode text|json|transcript for headless execution, "
+            "or --mode rpc for JSONL RPC."
+        )
+
+
 async def run_openai_tui(
     model: str | None,
     cwd: Path,
@@ -645,11 +763,14 @@ async def run_openai_tui(
     append_system_prompt: str | None = None,
     trust_override: TrustOverride | None = None,
     *,
+    append_system_prompt_paths: tuple[Path, ...] = (),
     thinking_level_override: ThinkingLevel | None = None,
 ) -> str | None:
     """Run the Textual TUI and return its resumable session id, if any."""
+    _require_interactive_terminal()
     release_notes_notice = startup_release_notes_notice(_current_version())
     startup_notices = (release_notes_notice.message,) if release_notes_notice is not None else ()
+    deferred_update_notice = _deferred_startup_update_notice() if update_notice is None else None
     return await run_tui_app(
         model=model,
         cwd=cwd,
@@ -659,10 +780,12 @@ async def run_openai_tui(
         auto_compact_token_threshold=auto_compact_token_threshold,
         initial_prompt=initial_prompt,
         startup_update_notice=update_notice.message if update_notice is not None else None,
+        deferred_startup_update_notice=deferred_update_notice,
         startup_notices=startup_notices,
         extension_paths=extension_paths,
         extensions_enabled=extensions_enabled,
         project_extensions_enabled=project_extensions_enabled,
+        append_system_prompt_paths=append_system_prompt_paths,
         custom_system_prompt=custom_system_prompt,
         append_system_prompt=append_system_prompt,
         trust_override=trust_override,
@@ -672,6 +795,25 @@ async def run_openai_tui(
 
 def _startup_update_notice() -> UpdateNotice | None:
     return startup_update_notice(_current_version())
+
+
+def _cached_startup_update_notice() -> UpdateNotice | None:
+    """Return a cached update notice without contacting PyPI."""
+    notice, _check_due = cached_update_notice(_current_version())
+    return notice
+
+
+def _deferred_startup_update_notice() -> Callable[[], str | None] | None:
+    """Return a blocking PyPI check for the TUI to run when the cache is stale."""
+    _notice, check_due = cached_update_notice(_current_version())
+    if not check_due:
+        return None
+
+    def check() -> str | None:
+        notice = _startup_update_notice()
+        return notice.message if notice is not None else None
+
+    return check
 
 
 def update_models_command() -> None:
@@ -796,6 +938,23 @@ def _resolve_append_system_prompts(values: tuple[str, ...] | list[str]) -> str |
     return "\n\n".join(
         _resolve_prompt_input(value, option="--append-system-prompt") for value in values
     )
+
+
+def _existing_prompt_paths(values: tuple[str, ...] | list[str]) -> tuple[Path, ...]:
+    """Return absolute paths for prompt arguments that name existing files."""
+    paths: list[Path] = []
+    for value in values:
+        try:
+            path = Path(value).expanduser()
+        except RuntimeError:
+            continue
+        try:
+            if path.exists():
+                paths.append(path.absolute())
+        except OSError:
+            # Prompt resolution reports inspection errors before this helper runs.
+            continue
+    return tuple(paths)
 
 
 def _merge_stdin_prompt(prompt: str) -> str:
@@ -992,12 +1151,20 @@ async def run_openai_rpc_mode(
     )
     provider = create_model_provider(
         selection.provider,
-        model=selection.model,
-        inference_provider=inference_provider,
-        thinking_level=resolve_startup_thinking_level(
-            selection.provider,
-            selection.model,
-            cli_override=thinking_level_override,
+        # The staged loader resolves saved live Codex defaults before activation.
+        model=selection.model if selection.model in selection.provider.models else None,
+        inference_provider=outbound_huggingface_inference_provider(
+            inference_provider,
+            inference_provider_mode,
+        ),
+        thinking_level=(
+            resolve_startup_thinking_level(
+                selection.provider,
+                selection.model,
+                cli_override=thinking_level_override,
+            )
+            if selection.model in selection.provider.models
+            else None
         ),
     )
     session = await CodingSession.load(
@@ -1134,12 +1301,24 @@ async def run_openai_print_mode(
         )
         initial_provider = create_model_provider(
             static_selection.provider,
-            model=static_selection.model,
-            inference_provider=runtime_inference,
-            thinking_level=resolve_startup_thinking_level(
-                static_selection.provider,
-                static_selection.model,
-                cli_override=thinking_level_override,
+            # Saved live Codex references require staged account discovery.
+            model=(
+                static_selection.model
+                if static_selection.model in static_selection.provider.models
+                else None
+            ),
+            inference_provider=outbound_huggingface_inference_provider(
+                runtime_inference,
+                runtime_inference_mode,
+            ),
+            thinking_level=(
+                resolve_startup_thinking_level(
+                    static_selection.provider,
+                    static_selection.model,
+                    cli_override=thinking_level_override,
+                )
+                if static_selection.model in static_selection.provider.models
+                else None
             ),
         )
         selected_provider = static_selection.provider.name
@@ -1322,6 +1501,18 @@ async def run_print_mode(
     if startup_model_override:
         await session.apply_startup_model_override(model)
     session.extension_runtime.set_ui_bridge(StderrUiBridge())
+    extension_turns: list[tuple[str, str | None, dict[str, JSONValue] | None]] = []
+    extension_wake = asyncio.Event()
+
+    def request_extension_turn(
+        content: str, custom_type: str | None, details: dict[str, JSONValue] | None
+    ) -> None:
+        extension_turns.append((content, custom_type, details))
+        extension_wake.set()
+
+    session.extension_runtime.set_turn_requested_callback(request_extension_turn)
+    if output == PrintOutputMode.json:
+        session.extension_runtime.set_host_event_listener(_print_extension_event)
     for diagnostic in session.resource_diagnostics:
         if diagnostic.kind == "project-trust":
             typer.echo(diagnostic.format(), err=True)
@@ -1329,6 +1520,7 @@ async def run_print_mode(
     renderer = create_event_renderer(
         output,
         custom_message_renderer=session.extension_runtime.render_custom_message,
+        cwd=session.cwd,
     )
     try:
         terminal_command = parse_terminal_command(prompt)
@@ -1368,9 +1560,45 @@ async def run_print_mode(
             return True
         async for event in session.prompt(prompt):
             renderer.render(event)
+        # Background extension work (such as background subagents) may still
+        # be running and may request follow-up turns: finish it before exiting.
+        while True:
+            if extension_turns:
+                content, custom_type, details = extension_turns.pop(0)
+                async for event in session.prompt(
+                    content, source="extension", custom_type=custom_type, details=details
+                ):
+                    renderer.render(event)
+                continue
+            queued = session.continue_queued()
+            if queued is not None:
+                # Delivered while the last run was ending: run it now.
+                async for event in queued:
+                    renderer.render(event)
+                continue
+            pending = session.extension_runtime.background_tasks
+            if not pending:
+                break
+            extension_wake.clear()
+            waiter = asyncio.ensure_future(extension_wake.wait())
+            try:
+                await asyncio.wait({*pending, waiter}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                waiter.cancel()
         return renderer.finish()
     finally:
         await session.aclose()
+
+
+def _print_extension_event(extension: str, event: str, data: dict[str, JSONValue]) -> None:
+    """Print an extension event inline with JSON print-mode events."""
+    typer.echo(
+        json.dumps(
+            {"type": "extension_event", "extension": extension, "event": event, "data": data},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    )
 
 
 class _MemorySessionStorage:

@@ -17,7 +17,8 @@ from pathlib import Path
 from subprocess import CompletedProcess, run
 from typing import Literal
 
-from tau_coding.update_check import PYPI_PACKAGE_NAME, fetch_latest_pypi_version
+from tau_coding.update_check import fetch_latest_pypi_version
+from tau_coding.version import PYPI_PACKAGE_NAME
 
 CommandRunner = Callable[..., CompletedProcess[str]]
 DetachedLauncher = Callable[..., object]

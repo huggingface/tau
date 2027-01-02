@@ -39,10 +39,12 @@ refresh failures leave the existing list usable. A missing active model after a
 catalog refresh does not prevent either picker from opening or interrupt the
 committed provider. Model selections and thinking
 changes in the TUI update immediately, but only the final selection is recorded
-in session history before the next accepted user message. Unsent selections are
-lost on restart and do not update defaults for future sessions. Use `tau update --models` for
-forced public-catalog revalidation or `TAU_OFFLINE=1` to disable catalog network
-access.
+in session history before the next accepted user message. At that commit point,
+Tau also remembers the selected model and any explicitly chosen thinking level
+for that provider/model pair. Unsent selections are lost on restart and leave
+saved defaults unchanged. Automatic thinking coercion during a model preview is
+never saved. Use `tau update --models` for forced public-catalog revalidation or
+`TAU_OFFLINE=1` to disable catalog network access.
 
 ## `/sidebar`
 
@@ -55,7 +57,9 @@ right position.
 ## Sidebar file editor
 
 Click a prompt template, context file, or skill row in the sidebar to open its
-file in an editor in the main UI area. Skill rows open only their main
+file in an editor in the main UI area. The **Context** section includes project
+instructions and existing files passed through `--append-system-prompt`; literal
+append arguments do not create rows. Skill rows open only their main
 `SKILL.md`, not supporting files from the skill directory. Editable rows use a
 highlighted, underlined hover state. Use the arrow keys to move the editing
 cursor. Press Ctrl+S to write changes to disk; Tau keeps the editor open and
@@ -63,7 +67,8 @@ reports either success or the write error. Tau refuses to overwrite a file
 that changed on disk after you opened it, and keeps the current editor open if
 you click another file while it has unsaved changes. Save or close the current
 file first. Press Escape to restore the transcript. Run `/reload` afterward to
-apply changed resources to the active session.
+apply changed resources to the active session. CLI append files are read only at
+startup, so restart Tau after editing one to update the effective prompt.
 
 ## `/tree`
 

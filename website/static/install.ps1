@@ -37,14 +37,14 @@ if (-not $uv) {
 
     $uv = Find-Uv
     if (-not $uv) {
-        throw "uv was installed but its executable could not be found. Open a new terminal and run: uv tool install tau-ai"
+        throw "uv was installed but its executable could not be found. Open a new terminal and run: uv tool install tau"
     }
 }
 
 Write-Host "Installing Tau with $uv ..."
-& $uv tool install tau-ai
+& $uv tool install tau
 if ($LASTEXITCODE -ne 0) {
-    throw "uv could not install Tau."
+    throw "uv could not install Tau. Already have tau-ai? See https://twotimespi.dev/quickstart/#moving-from-tau-ai"
 }
 
 $toolBin = (& $uv tool dir --bin | Select-Object -Last 1).Trim()

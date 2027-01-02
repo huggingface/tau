@@ -10,7 +10,7 @@ from inspect import isawaitable
 from typing import Literal
 
 from tau_agent.events import AgentEvent, MessageEndEvent, MessageStartEvent
-from tau_agent.loop import AfterToolCall, BeforeToolCall, run_agent_loop
+from tau_agent.loop import AfterToolCall, BeforeToolCall, provider_context, run_agent_loop
 from tau_agent.messages import (
     AgentMessage,
     AssistantMessage,
@@ -19,7 +19,9 @@ from tau_agent.messages import (
     UserMessage,
 )
 from tau_agent.provider import ModelProvider
+from tau_agent.provider_events import AssistantMessageEvent
 from tau_agent.tools import AgentTool
+from tau_agent.turns import FinishTurn
 
 EventListener = Callable[[AgentEvent], Awaitable[None] | None]
 QueueMode = Literal["one_at_a_time", "all"]
@@ -46,6 +48,7 @@ class AgentHarnessConfig:
     session_id: str | None = None
     before_tool_call: BeforeToolCall | None = None
     after_tool_call: AfterToolCall | None = None
+    finish_turn: FinishTurn | None = None
 
 
 class SimpleCancellationToken:
@@ -146,7 +149,6 @@ class AgentHarness:
 
     def prompt_message(self, message: AgentMessage) -> AsyncIterator[AgentEvent]:
         self._ensure_not_running()
-        self._running = True
         return self._run(prompts=(message,))
 
     def prompt(self, content: str) -> AsyncIterator[AgentEvent]:
@@ -154,15 +156,32 @@ class AgentHarness:
 
     def continue_(self) -> AsyncIterator[AgentEvent]:
         self._ensure_not_running()
-        self._running = True
         return self._run()
+
+    def stream_aside(self, message: AgentMessage) -> AsyncIterator[AssistantMessageEvent]:
+        """Stream one answer to ``message`` without recording it or running tools.
+
+        The request repeats the next run's model, system prompt, tools and
+        transcript, so it reuses the provider's prompt cache.
+        """
+        return self._config.provider.stream_response(
+            model=self._config.model,
+            system=self._config.system,
+            messages=provider_context([*self._messages, message]),
+            tools=list(self._config.tools),
+            session_id=self._config.session_id,
+        )
 
     async def _run(
         self,
         *,
         prompts: Sequence[AgentMessage] = (),
     ) -> AsyncIterator[AgentEvent]:
+        # An unstarted async generator never enters its finally block. Reserve
+        # the run on first iteration, rechecking streams prepared while idle.
+        self._ensure_not_running()
         signal = SimpleCancellationToken()
+        self._running = True
         self._current_signal = signal
         try:
             # Repair dangling tool calls here, not in prompt()/continue_(),
@@ -186,6 +205,7 @@ class AgentHarness:
                 get_follow_up_messages=self._drain_follow_up_messages,
                 before_tool_call=self._config.before_tool_call,
                 after_tool_call=self._config.after_tool_call,
+                finish_turn=self._config.finish_turn,
             ):
                 await self._notify(event)
                 yield event

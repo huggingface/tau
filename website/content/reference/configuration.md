@@ -50,8 +50,9 @@ launching `tau`.
 ├── models-store.json   # refreshed models.dev catalog cache
 ├── codex-models-store.json # account-scoped Codex model snapshot
 ├── credentials.json    # saved API keys / OAuth tokens (0600, atomic writes)
+├── credentials.json.lock # serializes OAuth refreshes across Tau processes
 ├── state/extensions/    # built-in integration state, including llama.cpp
-├── settings.json       # general settings (trust default, shell prefix)
+├── settings.json       # general settings (trust default, shell prefix, disabled extensions)
 ├── trust.json          # versioned project-input trust decisions
 ├── tui.json            # TUI theme, keybindings, and layout
 ├── sessions/           # saved sessions, per project
@@ -67,14 +68,34 @@ launching `tau`.
 Tau also reads user-level `.agents` resources: `~/.agents/skills/`,
 `~/.agents/prompts/`, `~/.agents/AGENTS.md`.
 
+`settings.json` may also contain a `subagents` object, `{"enabled": true,
+"maxDepth": 2, "maxConcurrent": 4}`, for the built-in
+[subagents](/guides/subagents/). The `--no-subagents` and `--subagents-depth`
+flags and the `TAU_SUBAGENTS` / `TAU_SUBAGENTS_MAX_DEPTH` environment variables
+override it.
+
 `settings.json` may contain `"defaultProjectTrust": "ask" | "always" |
 "never"`. It is user-global only; a project cannot choose its own trust
 policy. The default is `ask`. Interactive `ask` opens the trust modal; headless
 `ask` safely declines. `trust.json` is managed atomically by Tau; do not add
 relative paths or unknown fields. See [Project trust](/guides/project-trust/).
 
+`settings.json` may also list extensions to leave off, built-ins included:
+
+```json
+{ "extensions": { "disabled": ["llama.cpp", "my-extension"] } }
+```
+
+`/extensions` in the TUI edits this list and reloads. Names match built-in,
+user and trusted project extensions; one passed with `-e` always loads.
+`--disable-extension NAME` (or `TAU_DISABLED_EXTENSIONS=a,b`) adds names for one
+run without changing the file, and `--enable-extension NAME` (or
+`TAU_ENABLED_EXTENSIONS=a,b`) takes names off it for one run. When both name an
+extension, it stays off.
+
 Startup update checks cache their latest PyPI result in
-`~/.tau/cache/update-check.json` and refresh at most once per day. Set
+`~/.tau/cache/update-check.json` and refresh at most once per day. A failed
+check (for example while offline) is retried after an hour. Set
 `TAU_NO_UPDATE_CHECK=1` to disable the check; Tau also skips it when `CI` is set.
 
 `models-store.json` caches an ETag-revalidated models.dev catalog newer than the
@@ -151,7 +172,9 @@ Tau separates provider metadata from runtime preferences:
 - `src/tau_coding/data/catalog.toml` ships the built-in provider/model catalog.
 - `~/.tau/catalog.toml` optionally adds personal providers or overlays built-ins.
 - `~/.tau/providers.json` stores runtime preferences such as the default provider,
-  default model, scoped models, headers, and timeout/retry settings.
+  default model, scoped models, headers, and timeout/retry settings. Tau updates
+  the default model automatically when a committed interactive `/model` selection
+  finishes its preview at the next message.
 
 The built-in llama.cpp backend stores only its normalized endpoint and safe
 server-reported model snapshot at `~/.tau/state/extensions/llama.cpp.json`.
@@ -312,21 +335,23 @@ Provider preferences live in `~/.tau/providers.json`:
 - `headers` is optional (string→string). For example, Hugging Face organization
   billing can be configured with `"headers": { "X-HF-Bill-To": "my-org" }` on
   the `huggingface` provider preference. `thinking_defaults` remembers the
-  preferred thinking level per model for new sessions; resumed sessions still use
-  their session history. The built-in `huggingface` preference also accepts
+  preferred thinking level per model for new sessions; Tau updates it when an
+  explicitly previewed thinking choice is committed by sending a message. Unsent
+  choices, model-driven compatibility coercions, and `--thinking` overrides do
+  not update it. Resumed sessions still use their session history. The built-in
+  `huggingface` preference also accepts
   `"inference_providers": { "zai-org/GLM-5.2": "deepinfra" }`. Each key must be
   a configured model and each value an explicit provider suffix advertised by
   Hugging Face—not the `fastest`, `cheapest`, or `preferred` routing policies.
   Tau snapshots the selected suffix into new session metadata as a fixed route,
   retains it on resume, and sends only the suffixed wire model; ordinary model
   identity and catalog metadata remain unsuffixed. Without a preference, Tau
-  starts in automatic mode and records the `x-inference-provider` reported by
-  the first successful response as a sticky but recoverable route. After a
-  retryable pre-output HTTP failure exhausts provider-level retries, Tau clears
-  that automatic pin, retries the interrupted turn once through Hugging Face
-  automatic routing, and stores the successful replacement. Explicitly configured
-  routes never fail over. `/session` reports both mode and current route; changing
-  the active session route is available through the external
+  starts in automatic mode and sends the bare model ID on every request. It
+  records each response's `x-inference-provider` for diagnostics, and `/session`
+  labels the latest value as the last observed provider rather than a route.
+  Resuming an automatic session ignores routes saved by older sticky-routing
+  versions. Explicitly configured routes remain fixed. Changing the active
+  session route is available through the external
   [`tau-huggingface`](https://github.com/alejandro-ao/tau-huggingface) extension;
   clone it and launch Tau with `tau -e ./tau-huggingface`, then use `/hf route`.
   `timeout_seconds` defaults to `60` (> 0); `max_retries`
@@ -336,7 +361,12 @@ Provider preferences live in `~/.tau/providers.json`:
   otherwise successful HTTP 200 response. Anthropic retries `api_error`,
   `overloaded_error`, and `rate_limit_error`; OpenAI Codex retries transient
   events such as `server_is_overloaded`. In-stream errors remain terminal after
-  partial content to prevent duplicate output or tool calls. Existing session
+  partial content to prevent duplicate output or tool calls. When the retries
+  run out, the final error names what the last attempt saw: the exception type
+  and text (for example `ReadTimeout`), the HTTP status and provider message, or
+  the stream error code and message, plus the attempt count. The same text
+  appears in the TUI, RPC events, the session file, and
+  `~/.tau/logs/agent-calls.jsonl`. Existing session
   records that contain a Hugging Face route but predate route-mode metadata are
   treated as fixed, preventing an upgrade from overriding a potentially explicit
   user selection.

@@ -2,23 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, cast
 from uuid import uuid4
 
 from tau_agent.messages import AgentMessage, ToolResultMessage
 from tau_agent.tools import AgentTool, AgentToolResult
 from tau_agent.types import JSONValue
 
+T = TypeVar("T")
+
 if TYPE_CHECKING:
     from textual import events
     from textual.widget import Widget
 
     from tau_coding.extensions.providers import DynamicProvider
-    from tau_coding.extensions.runtime import ExtensionRuntime
+    from tau_coding.extensions.runtime import ExtensionRpcHandler, ExtensionRuntime
     from tau_coding.local_backends import LocalBackend
     from tau_coding.paths import TauPaths
     from tau_coding.project_trust import ProjectTrustResolution
@@ -987,6 +990,25 @@ class ExtensionContext:
         return resolution is not None and resolution.trusted
 
     @property
+    def allowed_tool_names(self) -> frozenset[str] | None:
+        """Return the session's tool allowlist (``--tools``), or ``None``.
+
+        A host that constructs child ``CodingSession``s should forward it, so
+        children cannot use tools the parent was not given.
+        """
+        self._generation.assert_active()
+        return self._runtime.session_view.allowed_tool_names
+
+    @property
+    def project_extensions_enabled(self) -> bool:
+        """Return whether the session loads project-local extensions.
+
+        Child sessions should forward it, so they keep the project's hooks.
+        """
+        self._generation.assert_active()
+        return self._runtime.session_view.project_extensions_enabled
+
+    @property
     def is_running(self) -> bool:
         """Return whether an agent run is currently active."""
         self._generation.assert_active()
@@ -1206,6 +1228,52 @@ class ExtensionAPI:
             deliver_as=deliver_as,
             trigger_turn=trigger_turn,
         )
+
+    def emit_event(self, event: str, data: dict[str, JSONValue] | None = None) -> None:
+        """Send a named event with JSON data to the host frontend.
+
+        Headless hosts forward it to their clients: RPC mode writes an
+        ``extension_event`` record at any time (not only while a prompt runs)
+        and JSON print mode prints the same record inline. Interactive and
+        plain-text frontends ignore it. Use it for live state a client may
+        want to show, such as background work an extension runs.
+        """
+        self._generation.assert_active()
+        self._runtime.emit_host_event(self._extension_name, event, dict(data or {}))
+
+    def register_rpc_command(self, name: str, handler: ExtensionRpcHandler) -> None:
+        """Register a headless (RPC) command handled by this extension.
+
+        ``handler`` receives the command object (without ``type``/``id``) and
+        returns the JSON ``data`` of a successful response; raising an
+        exception sends an error response with its message. Built-in RPC
+        commands always take precedence; the first extension per name wins.
+        """
+        self._generation.assert_active()
+        self._runtime.register_rpc_command(self._source_id, self._extension_name, name, handler)
+
+    def run_in_background(self, coroutine: Coroutine[object, object, T]) -> asyncio.Task[T]:
+        """Run extension-owned work as a task the host can wait for.
+
+        One-shot hosts (``tau -p``) keep the process alive until every
+        background task finishes and every turn it requested has run, so work
+        started here is not cut off when the first answer ends.
+        """
+        self._generation.assert_active()
+        task = asyncio.get_running_loop().create_task(coroutine)
+        self._runtime.track_background_task(cast("asyncio.Task[object]", task))
+        return task
+
+    def set_disabled_tools(self, names: Iterable[str]) -> None:
+        """Hide tools (by name) from the model, or restore them with an empty set.
+
+        The set is owned by this extension and replaces its previous one; the
+        session hides the union across extensions and rebuilds its system
+        prompt. Runs already in progress keep their tool list, so the change
+        applies from the next run.
+        """
+        self._generation.assert_active()
+        self._runtime.set_disabled_tools(self._extension_name, frozenset(names))
 
     async def append_entry(self, namespace: str, data: dict[str, JSONValue]) -> None:
         """Persist extension-owned data to the session as a custom entry."""

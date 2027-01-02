@@ -5,7 +5,7 @@ and process-local provider definitions; observe lifecycle events; intercept tool
 calls and results; show UI dialogs and sidebar sections; and customize message
 rendering.
 
-For Hugging Face-specific routing extensions, `set_inference_provider(<provider>)` selects a fixed route while `set_inference_provider(None)` restores recoverable automatic routing. Read both `context.inference_provider` (current route) and `context.inference_provider_mode` (`automatic` or `fixed`) when presenting route status.
+For Hugging Face-specific routing extensions, `set_inference_provider(<provider>)` selects a fixed route while `set_inference_provider(None)` restores non-sticky automatic routing. In fixed mode, `context.inference_provider` is the outbound route. In automatic mode, it is the last provider reported by Hugging Face, if any, and is diagnostic only. Always read it together with `context.inference_provider_mode` (`automatic` or `fixed`).
 
 Once a session is bound, `context.available_providers` returns the provider IDs
 Tau can currently call, and `context.available_model_choices` returns frozen
@@ -77,6 +77,14 @@ extension-name counts; detailed runtime metadata retains `source="built-in"`,
 the stable `built-in:<name>` source ID, and the hidden flag. A setup failure is a
 normal extension diagnostic and rolls back that source's registrations without
 blocking later extensions or startup.
+
+`/extensions` lists every extension (built-ins included) and turns them on or
+off: the list is saved as `"extensions": {"disabled": [...]}` in
+`~/.tau/settings.json` and applied with a reload. A disabled extension is never
+imported; `-e` paths always load. `--disable-extension NAME` (or
+`TAU_DISABLED_EXTENSIONS=a,b`) adds names for one run; `--enable-extension NAME`
+(or `TAU_ENABLED_EXTENSIONS=a,b`) loads names the file turns off. When both name
+an extension, it stays off.
 
 Every staged runtime loads each declaration once. Reload, resume, new-session,
 and cwd replacement create a fresh generation; retiring the old generation
@@ -203,6 +211,26 @@ possible but use, reset, and model-management actions are unavailable. Retiring
 or reloading a generation cancels its backend operations and discards late
 results. The built-in `/local` command opens the generic TUI host; print mode
 reports that the command is interactive-only.
+
+## Final submissions
+
+A custom tool may return `AgentToolResult(..., details=structured_result,
+terminate=True)` after successfully accepting a final submission. As in Pi, this
+skips the automatic follow-up model call only when every final result in the
+nonempty batch explicitly terminates. All sibling tools finish; mixed batches
+continue. Queued steering/follow-ups still receive responses. Progress flags do
+not count; final post-hook results do. `terminate` is runtime-only metadata, not
+part of the transcript's `ToolResultMessage`, and is not cancellation.
+
+There is no special built-in terminate tool. See the complete
+`examples/extensions/structured_output.py` example and
+`website/content/guides/extensions.md`. Invalid submissions raise a tool error
+rather than terminate. The example retains validated data in result `details`
+and writes no external file.
+
+Hosts needing a strict stop before queue polling can configure the portable
+harness's `finish_turn` callback instead; see `architecture.md` and
+`website/content/internals/agent-loop.md`. This is not an extension hook.
 
 ## Development checklist
 

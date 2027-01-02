@@ -4,12 +4,13 @@ Tau now performs a small, best-effort update check in CLI startup paths that lau
 
 ## What was added
 
-- `tau_coding.update_check` fetches PyPI metadata for the published package (`tau-ai`).
+- `tau_coding.update_check` fetches PyPI metadata for `tau`. Version lookup, update checks, and installer commands share `tau_coding.version.PYPI_PACKAGE_NAME`.
 - Versions are compared with `packaging.version.Version` so PEP 440 releases sort correctly.
-- The result is cached under `~/.tau/cache/update-check.json` and refreshed at most once per day.
+- The result is cached under `~/.tau/cache/update-check-tau.json` and refreshed at most once per day. This keeps it separate from the `tau-ai` cache (`update-check.json`) while sharing the same settings, sessions, and release-note history.
 - Failures are quiet no-ops: network errors, malformed JSON, missing fields, and invalid versions do not stop startup.
+- Failed fetches are cached too (`"failed": true`) and retried after an hour, so offline launches do not each wait for the 1.5 s request timeout.
 - `TAU_NO_UPDATE_CHECK=1` disables the check, and the check is skipped automatically when `CI` is set.
-- `tau update` upgrades `tau-ai` with the package manager that owns the active Tau environment.
+- `tau update` upgrades `tau` with the package manager that owns the active Tau environment.
 
 ## Where it belongs
 
@@ -17,7 +18,8 @@ This lives in `tau_coding`, not `tau_agent`, because update notification is CLI 
 
 ## Output policy
 
-- TUI startup renders the update notice as the first transcript item in fixed bright-yellow, bold styling, before release notes, provider errors, theme diagnostics, or session history.
+- TUI startup renders a cached update notice as the first transcript item in fixed bright-yellow, bold styling, before release notes, provider errors, theme diagnostics, or session history.
+- The TUI never waits for PyPI. `cached_update_notice` reads only the cache; when a check is due, the app runs `startup_update_notice` in a daemon thread after mount and appends the notice when it resolves (as a toast if an agent turn is streaming). The daemon thread keeps an early quit from waiting on the request.
 - Print mode writes the notice to stderr for normal text output.
 - Structured print output (`--mode json`) suppresses the notice to avoid corrupting scripted output.
 - Utility commands (`tau --version`, `tau update`, `tau sessions`, `tau export`, `tau providers`, `tau setup`) do not run the update check.
@@ -27,7 +29,7 @@ This lives in `tau_coding`, not `tau_agent`, because update notification is CLI 
 `tau update` inspects the active environment before running anything:
 
 - `uv-receipt.toml` means uv owns the tool. Tau fetches the latest stable PyPI
-  version and runs `uv tool install tau-ai@<latest-version>`, explicitly replacing
+  version and runs `uv tool install tau@<latest-version>`, explicitly replacing
   any version pin recorded when the tool was installed. On Windows, Tau hands
   this command to a detached PowerShell process. The helper waits for the
   original Tau PID to exit before invoking uv, preventing Windows from partially
@@ -40,8 +42,8 @@ This lives in `tau_coding`, not `tau_agent`, because update notification is CLI 
   helper launches them with non-shell `ProcessStartInfo`, preserving spaces,
   metacharacters, embedded quotes, empty arguments, and trailing backslashes on
   Windows PowerShell 5.1 and PowerShell 7 without interpolated shell execution.
-- `pipx_metadata.json` means pipx owns it, so Tau runs `pipx upgrade tau-ai`.
-- The distribution's standard `INSTALLER` metadata identifies ordinary uv and pip installs. Tau runs either `uv pip install --python <current-python> --upgrade tau-ai` or `<current-python> -m pip install --upgrade tau-ai`, targeting the environment that is running Tau.
+- `pipx_metadata.json` means pipx owns it, so Tau runs `pipx upgrade tau`.
+- The distribution's standard `INSTALLER` metadata identifies ordinary uv and pip installs. Tau runs either `uv pip install --python <current-python> --upgrade tau` or `<current-python> -m pip install --upgrade tau`, targeting the environment that is running Tau.
 
 Tau does not fall through to another installer when the selected command fails. Direct-URL and editable installs are sent back to their original source; Conda/Pixi-managed and unrecognized environments get manual instructions rather than being modified with pip. Editable checkout installs can be refreshed with `uv tool install --editable --force .`.
 

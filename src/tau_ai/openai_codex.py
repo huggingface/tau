@@ -13,6 +13,7 @@ import httpx
 from tau_agent.messages import (
     AgentMessage,
     AssistantMessage,
+    CustomMessage,
     ImageContent,
     TextContent,
     ThinkingContent,
@@ -44,11 +45,16 @@ from tau_ai.env import (
 )
 from tau_ai.events import AssistantMessageEvent
 from tau_ai.http import create_async_client
-from tau_ai.http_errors import provider_http_error_message
 from tau_ai.model_catalog import RuntimeModel, RuntimeModelCatalog, RuntimeThinkingLevel
 from tau_ai.model_limits import RuntimeModelLimits
 from tau_ai.openai_cache import openai_prompt_cache_key
 from tau_ai.provider import CancellationToken
+from tau_ai.provider_errors import (
+    provider_exception_error_event,
+    provider_http_error_event,
+    provider_stream_error_event,
+    with_attempts,
+)
 from tau_ai.retry import (
     RETRYABLE_TRANSPORT_ERRORS,
     provider_retry_event,
@@ -70,6 +76,9 @@ class OpenAICodexCredentials:
 
 
 type OpenAICodexCredentialResolver = Callable[[], Awaitable[OpenAICodexCredentials]]
+type OpenAICodexCredentialRefresher = Callable[
+    [OpenAICodexCredentials], Awaitable[OpenAICodexCredentials | None]
+]
 type OpenAICodexClientVersionResolver = Callable[[], Awaitable[str]]
 
 
@@ -78,6 +87,12 @@ class OpenAICodexConfig:
     """Configuration for the OpenAI Codex subscription Responses endpoint."""
 
     credential_resolver: OpenAICodexCredentialResolver
+    # Called after an HTTP 401 with the credentials the server rejected. It
+    # returns credentials to retry with, or ``None`` when nothing can be
+    # refreshed and the 401 should surface as is. A request retries this way
+    # at most once. The server can revoke a session before its stored expiry,
+    # so a 401 is the only reliable signal that the access token is dead.
+    credential_refresher: OpenAICodexCredentialRefresher | None = None
     base_url: str = DEFAULT_OPENAI_CODEX_BASE_URL
     headers: Mapping[str, str] | None = None
     timeout_seconds: float = DEFAULT_OPENAI_COMPATIBLE_TIMEOUT_SECONDS
@@ -145,6 +160,26 @@ class OpenAICodexProvider:
     async def _fetch_model_catalog(self) -> object:
         client = self._get_client()
         credentials = await self._config.credential_resolver()
+        client_version = (
+            await self._config.client_version_resolver()
+            if self._config.client_version_resolver is not None
+            else self._config.client_version
+        )
+        response = await self._get_model_catalog(client, credentials, client_version)
+        if response.status_code == 401:
+            refreshed = await self._refresh_rejected_credentials(credentials)
+            if refreshed is not None:
+                credentials = refreshed
+                response = await self._get_model_catalog(client, credentials, client_version)
+        response.raise_for_status()
+        return response.json()
+
+    async def _get_model_catalog(
+        self,
+        client: httpx.AsyncClient,
+        credentials: OpenAICodexCredentials,
+        client_version: str,
+    ) -> httpx.Response:
         self._account_id = credentials.account_id
         headers = _build_codex_headers(
             self._config.headers,
@@ -154,19 +189,20 @@ class OpenAICodexProvider:
         )
         headers["accept"] = "application/json"
         headers.pop("content-type", None)
-        client_version = (
-            await self._config.client_version_resolver()
-            if self._config.client_version_resolver is not None
-            else self._config.client_version
-        )
-        response = await client.get(
+        return await client.get(
             _resolve_codex_models_url(self._config.base_url),
             params={"client_version": client_version},
             headers=headers,
             timeout=self._config.model_catalog_timeout_seconds,
         )
-        response.raise_for_status()
-        return response.json()
+
+    async def _refresh_rejected_credentials(
+        self,
+        rejected: OpenAICodexCredentials,
+    ) -> OpenAICodexCredentials | None:
+        if self._config.credential_refresher is None:
+            return None
+        return await self._config.credential_refresher(rejected)
 
     def stream_response(
         self,
@@ -219,11 +255,21 @@ class OpenAICodexProvider:
             url = _resolve_codex_url(self._config.base_url)
 
             attempt = 0
+            # A 401 gets one credential refresh and one retry per request.
+            # The refresh does not spend the transient-retry budget, and a
+            # second 401 surfaces as an error rather than looping.
+            unauthorized_refreshed = False
+            auth_retries = 0
+            retry_credentials: OpenAICodexCredentials | None = None
             while True:
                 emitted_content = False
                 emitted_thinking = False
                 try:
-                    credentials = await self._config.credential_resolver()
+                    if retry_credentials is not None:
+                        credentials = retry_credentials
+                        retry_credentials = None
+                    else:
+                        credentials = await self._config.credential_resolver()
                     headers = _build_codex_headers(
                         self._config.headers,
                         access_token=credentials.access_token,
@@ -240,6 +286,17 @@ class OpenAICodexProvider:
                         if response.status_code >= 400:
                             body = await response.aread()
                             body_text = body.decode(errors="replace")
+                            if response.status_code == 401 and not unauthorized_refreshed:
+                                # Set only once the refresher returns: if it
+                                # hits a transport error, the bounded network
+                                # retry below may reach this point again.
+                                retry_credentials = await self._refresh_rejected_credentials(
+                                    credentials
+                                )
+                                unauthorized_refreshed = True
+                                if retry_credentials is not None:
+                                    auth_retries += 1
+                                    continue
                             if self._should_retry(
                                 attempt,
                                 status_code=response.status_code,
@@ -263,24 +320,22 @@ class OpenAICodexProvider:
                                 if not await wait_for_retry(delay, signal=signal):
                                     return
                                 continue
-                            yield ProviderErrorEvent(
-                                message=provider_http_error_message(
-                                    provider_name=self._config.provider_name,
-                                    status_code=response.status_code,
-                                    body=body_text,
-                                    model=model,
-                                ),
-                                data={
-                                    "status_code": response.status_code,
-                                    "body": body_text,
-                                    "attempts": attempt + 1,
-                                },
+                            yield provider_http_error_event(
+                                provider_name=self._config.provider_name,
+                                status_code=response.status_code,
+                                body=body_text,
+                                attempts=attempt + 1 + auth_retries,
+                                model=model,
                             )
                             return
 
                         yield ProviderResponseStartEvent(model=model)
                         stream_error: dict[str, JSONValue] | None = None
-                        async for event in _codex_provider_events(response, signal=signal):
+                        async for event in _codex_provider_events(
+                            response,
+                            signal=signal,
+                            provider_name=self._config.provider_name,
+                        ):
                             if isinstance(
                                 event,
                                 ProviderTextDeltaEvent | ProviderToolCallEvent,
@@ -297,6 +352,8 @@ class OpenAICodexProvider:
                             ):
                                 stream_error = _stream_error_event_data(event)
                                 break
+                            if isinstance(event, ProviderErrorEvent):
+                                event = with_attempts(event, attempt + 1)
                             yield event
                         if stream_error is None:
                             return
@@ -336,13 +393,20 @@ class OpenAICodexProvider:
                         if not await wait_for_retry(delay, signal=signal):
                             return
                         continue
-                    yield ProviderErrorEvent(
-                        message=str(exc),
-                        data={"attempts": attempt + 1},
+                    yield provider_exception_error_event(
+                        provider_name=self._config.provider_name,
+                        exc=exc,
+                        attempts=attempt + 1,
+                        model=model,
                     )
                     return
                 except Exception as exc:  # noqa: BLE001 - provider errors are surfaced as events
-                    yield ProviderErrorEvent(message=str(exc), data={"attempts": attempt + 1})
+                    yield provider_exception_error_event(
+                        provider_name=self._config.provider_name,
+                        exc=exc,
+                        attempts=attempt + 1,
+                        model=model,
+                    )
                     return
 
         return iterator()
@@ -445,7 +509,7 @@ def _messages_to_responses_input(
     items: list[JSONValue] = []
     assistant_index = 0
     for message in messages:
-        if isinstance(message, UserMessage):
+        if isinstance(message, (UserMessage, CustomMessage)):
             text, images = text_and_images(
                 message.content,
                 supports_images=supports_images,
@@ -541,6 +605,7 @@ async def _codex_provider_events(
     response: httpx.Response,
     *,
     signal: CancellationToken | None,
+    provider_name: str = "openai-codex",
 ) -> AsyncIterator[ProviderEvent]:
     content_parts: list[str] = []
     thinking_parts: list[str] = []
@@ -560,17 +625,13 @@ async def _codex_provider_events(
         if not isinstance(event_type, str):
             continue
 
-        if event_type == "error":
-            yield ProviderErrorEvent(
-                message=_error_message(event, fallback="OpenAI Codex returned an error"),
-                data={"event": event},
-            )
-            return
-
-        if event_type == "response.failed":
-            yield ProviderErrorEvent(
-                message=_response_error_message(event),
-                data={"event": event},
+        if event_type in {"error", "response.failed"}:
+            code, message = _stream_error_details(event)
+            yield provider_stream_error_event(
+                provider_name=provider_name,
+                code=code,
+                message=message,
+                event=event,
             )
             return
 
@@ -913,24 +974,6 @@ def _usage_from_response(event: Mapping[str, Any]) -> Usage | None:
         reasoning=reasoning,
         total_tokens=_int_or_zero(raw.get("total_tokens")),
     )
-
-
-def _response_error_message(event: Mapping[str, Any]) -> str:
-    code, message = _stream_error_details(event)
-    if message:
-        return message
-    if code:
-        return f"OpenAI Codex response failed: {code}"
-    return "OpenAI Codex response failed"
-
-
-def _error_message(event: Mapping[str, Any], *, fallback: str) -> str:
-    code, message = _stream_error_details(event)
-    if message:
-        return message
-    if code:
-        return code
-    return fallback
 
 
 def _stream_error_details(event: Mapping[str, Any]) -> tuple[str | None, str | None]:

@@ -1,6 +1,6 @@
 # Tau release process
 
-Tau is published to PyPI as `tau-ai`. Publishing is intentionally tied to a
+Tau is published to PyPI as `tau`. Publishing is intentionally tied to a
 release decision, not to every commit that lands on `main`.
 
 ## What runs on ordinary `main` commits
@@ -26,14 +26,18 @@ A production release starts by intentionally changing that value.
 ## How to publish a release
 
 1. Choose the next version number.
-2. Update `[project].version` in `pyproject.toml` and any checked-in version
-   constants that back `tau --version`.
+2. Update `[project].version` in `pyproject.toml`, run `uv lock`, and prepend
+   the release notes to `src/tau_coding/data/release-notes/releases.json`.
+   `tau --version` reads the installed distribution metadata.
 3. Run the release checks locally, for example:
 
    ```bash
    uv run pytest
    uv run ruff check .
+   uv run ruff format --check .
    uv run mypy
+   uv build
+   uv run tau --version
    ```
 
 4. Open a PR with the version bump and release notes.
@@ -42,10 +46,23 @@ A production release starts by intentionally changing that value.
    package version, for example `v0.1.1`.
 7. The `Publish Python package` workflow runs from the published GitHub Release
    and uploads the package to PyPI.
-8. Verify the release at <https://pypi.org/project/tau-ai/>.
+8. Verify the release at <https://pypi.org/project/tau/> and run
+   `uvx tau@<version> --version` in a clean environment.
 
 Do not rely on the version-bump PR merge alone to publish the package. The
 release is intentionally triggered by publishing the GitHub Release.
+
+## One-time 0.5.0 package switch
+
+PyPI treats `tau` and `tau-ai` as distinct projects. Configure the `tau`
+Trusted Publisher for `huggingface/tau`, workflow `publish.yml`, environment
+`pypi`. Keep the old publisher for the final `tau-ai` migration release.
+
+The site deploys on pushes to `main`, before a GitHub Release uploads to PyPI.
+Verify the `tau` wheel and sdist on PyPI before switching the website's install
+button and `website/static/install.{sh,ps1}`. Keep the conda-forge name separate.
+Never install both PyPI distributions in the same environment: they own the
+same files and console script.
 
 ## Duplicate-version protection
 

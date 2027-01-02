@@ -404,6 +404,28 @@ def test_render_session_html_includes_usage_tab() -> None:
     assert 'window.location.hash === "#usage" || window.location.hash === "#cache"' in html
 
 
+def test_render_session_html_usage_separates_openrouter_backend() -> None:
+    entries = [
+        MessageEntry(id="root", message=UserMessage(content="Hello")),
+        MessageEntry(
+            id="reply",
+            parent_id="root",
+            message=AssistantMessage(
+                content="Hi",
+                provider="openrouter",
+                response_provider="Fireworks",
+                model="openai/gpt-4.1",
+                usage=Usage(input=10, output=5),
+            ),
+        ),
+    ]
+
+    html = render_session_html(entries)
+
+    assert "<th>Provider</th><th>Response Provider</th><th>Model</th>" in html
+    assert "<td>openrouter</td><td>Fireworks</td><td>openai/gpt-4.1</td>" in html
+
+
 def test_render_session_html_uses_tau_theme_palette() -> None:
     entries = [
         MessageEntry(id="root", message=UserMessage(content="Hello")),

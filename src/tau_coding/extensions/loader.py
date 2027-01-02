@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 import tomllib
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, replace
 from importlib.util import module_from_spec, spec_from_file_location
 from inspect import iscoroutinefunction
@@ -56,12 +56,35 @@ class ExtensionSourceMetadata:
     path: Path | None
 
 
+ExtensionState = Literal["on", "off", "failed"]
+
+
+@dataclass(frozen=True, slots=True)
+class ExtensionStatus:
+    """One extension as `/extensions` lists it: where it comes from and its state.
+
+    ``off`` means its name is turned off (settings or flag) so it never ran;
+    ``failed`` means its import or setup raised.
+    """
+
+    name: str
+    source: ExtensionSource
+    path: Path | None
+    state: ExtensionState
+
+
 @dataclass(frozen=True, slots=True)
 class ExtensionLoadResult:
-    """Loaded extensions plus non-fatal discovery/load diagnostics."""
+    """Loaded extensions plus non-fatal discovery/load diagnostics.
+
+    ``disabled`` lists the discovered extensions skipped because their name is
+    turned off; ``failed`` the ones whose import failed.
+    """
 
     extensions: tuple[LoadedExtension, ...]
     diagnostics: tuple[ResourceDiagnostic, ...]
+    disabled: tuple[DiscoveredExtension, ...] = ()
+    failed: tuple[DiscoveredExtension, ...] = ()
 
 
 def extension_dirs(
@@ -92,6 +115,7 @@ def discover_extensions(
     include_resource_dirs: bool = True,
     include_project_dir: bool = False,
     include_user_dir: bool = True,
+    disabled_names: Collection[str] = (),
 ) -> tuple[tuple[DiscoveredExtension, ...], tuple[ResourceDiagnostic, ...]]:
     """Discover extension entry files.
 
@@ -104,9 +128,19 @@ def discover_extensions(
     seen_paths: set[Path] = set()
     seen_names: set[str] = set()
 
+    disabled_seen: set[str] = set()
+
     def add(entry: DiscoveredExtension) -> None:
         resolved = entry.path.resolve()
         if resolved in seen_paths:
+            return
+        if entry.source != "explicit" and entry.name in disabled_names:
+            # A turned-off extension must not claim its name: an explicit `-e`
+            # path of the same name still loads. It is listed once, as off.
+            seen_paths.add(resolved)
+            if entry.name not in disabled_seen:
+                disabled_seen.add(entry.name)
+                discovered.append(replace(entry, source_id=f"extension:{resolved.as_uri()}"))
             return
         if entry.name in seen_names:
             diagnostics.append(
@@ -190,31 +224,46 @@ def load_extensions(
     include_resource_dirs: bool = True,
     include_project_dir: bool = False,
     include_user_dir: bool = True,
+    disabled_names: Collection[str] = (),
 ) -> ExtensionLoadResult:
-    """Discover and import extensions, isolating per-extension failures."""
+    """Discover and import extensions, isolating per-extension failures.
+
+    A discovered extension whose name is in ``disabled_names`` is not imported;
+    one passed explicitly (``-e``) loads anyway.
+    """
     discovered, diagnostics = discover_extensions(
         paths,
         extra_paths=extra_paths,
         include_resource_dirs=include_resource_dirs,
         include_project_dir=include_project_dir,
         include_user_dir=include_user_dir,
+        disabled_names=disabled_names,
     )
     # Discovery freezes every source before any import. Extension code may
     # mutate entry or parent symlinks during import/setup, but ownership stays
     # tied to the canonical source selected by the host.
     loaded: list[LoadedExtension] = []
+    disabled: list[DiscoveredExtension] = []
+    failed: list[DiscoveredExtension] = []
     all_diagnostics = list(diagnostics)
     for entry in discovered:
         source_id = entry.source_id
         if source_id is None:  # defensive: discovery always assigns it
             raise RuntimeError(f"extension source identity was not frozen: {entry.path}")
+        if entry.name in disabled_names and entry.source != "explicit":
+            disabled.append(entry)
+            continue
         extension, entry_diagnostics = _load_extension(entry, source_id=source_id)
         all_diagnostics.extend(entry_diagnostics)
         if extension is not None:
             loaded.append(extension)
+        else:
+            failed.append(entry)
     return ExtensionLoadResult(
         extensions=tuple(loaded),
         diagnostics=tuple(all_diagnostics),
+        disabled=tuple(disabled),
+        failed=tuple(failed),
     )
 
 

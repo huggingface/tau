@@ -19,6 +19,7 @@ command palette with **Ctrl+K**.
 | `/name <new name>` | Rename the current session and, in supported terminals, the terminal tab title |
 | `/model` | Refresh provider catalogs and open the model picker |
 | `/tools` | Browse active tools and open their full descriptions |
+| `/extensions` | List every extension, built-ins included, and turn them on or off (saved in `settings.json`, applied with a reload) |
 | `/scoped-models` | Refresh provider catalogs and choose favorite models for the Ctrl+P / Shift+Ctrl+P quick-cycle |
 | `/theme [name]` | Show or set the TUI theme |
 | `/login [provider]` | Connect a built-in provider with OAuth or an API key; Anthropic uses `anthropic-subscription` or `anthropic-api` |

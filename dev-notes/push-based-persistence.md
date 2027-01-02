@@ -55,9 +55,11 @@ change moves persistence to the same side of the event stream.
   leaves no durable trace and does not index the session.
 - A reconcile backstop in the `finally` of `prompt()`/`continue_()` closes the
   run generator and retries only messages whose `message_end` fired but whose
-  write failed. It is keyed on message identity, never counts: the loop emits
-  an assistant's `message_end` before appending it to the transcript, so
-  count-based sweeps can double-write. Each pending write retains one stable
+  write failed. It is keyed on message identity, never counts. The loop appends
+  assistant replies and tool results **before** yielding `message_end`. Otherwise
+  a consumer closing at that event could leave a reply on disk but not in memory,
+  or cause teardown to synthesize an interruption for a completed tool call.
+  Each pending write retains one stable
   message entry id; a retry reads durable ids and skips an entry whose append
   reached disk before raising. Only retries pay that read — a first attempt
   mints an id that cannot already be on disk. Repeated failures are logged
@@ -79,6 +81,8 @@ uv run pytest tests/test_agent_harness.py tests/test_coding_session.py tests/tes
 
 Key regression tests:
 
+- `test_cancel_at_message_end_preserves_completed_message` closes the stream at
+  a completed reply or tool result and compares JSONL, live and next-request history.
 - `test_cancelled_prompt_teardown_persists_interrupted_tool_result` replays the
   TUI interrupt exactly (`session.cancel()` then worker cancel, no await
   between) and asserts the session file holds the synthetic result adjacent to

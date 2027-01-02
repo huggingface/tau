@@ -24,6 +24,11 @@ User-facing documentation lives in `website/content/` and is published at
   later phases use it.
 - `adr/` — architecture decision records.
 - `catalog-model-safety.md` — checklist for adding providers and models to the built-in catalog safely.
+- `oauth-refresh-on-unauthorized.md` — why Codex refreshes its OAuth token
+  after a 401, and the lock that keeps processes sharing `credentials.json`
+  from spending one refresh token twice.
+- `provider-error-messages.md` — why every final provider error names its
+  exception type, HTTP status, or stream code instead of a bare "Error".
 - `google-stream-completion.md` — why native Google streams require an explicit
   `finishReason` before Tau reports successful completion.
 - `startup-thinking-level-fallback.md` — why startup resolves a valid thinking
@@ -34,5 +39,9 @@ User-facing documentation lives in `website/content/` and is published at
   failure handling, and Phase 5 validation.
 - `architecture/phase-6-local-inference-hardening.md` — second-backend contract
   validation, lifecycle hardening, migration, and security decisions.
+- `tui-latency-fixes.md` — profiled causes of slow prompt echo and startup, and
+  the stamp-validated caches and scheduling changes that fixed them.
+- `tui-transcript-spacing-and-tool-runs.md` — the uniform one-blank-line block
+  rhythm, invisible whitespace-only blocks, and same-tool run continuation.
 
 The roadmap is tracked in [GitHub issue #1](https://github.com/huggingface/tau/issues/1).

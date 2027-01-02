@@ -13,7 +13,7 @@
   ·
   <a href="https://twotimespi.dev/internals/architecture/">Architecture</a>
   ·
-  <a href="https://pypi.org/project/tau-ai/">PyPI</a>
+  <a href="https://pypi.org/project/tau/">PyPI</a>
   ·
   <a href="https://github.com/huggingface/tau/issues/1">Roadmap</a>
 </p>
@@ -58,9 +58,27 @@ or rendering. Frontends consume events.
 
 ## Install
 
-Tau is published on PyPI as `tau-ai` and installs a `tau` command.
-It requires Python 3.12 or newer. The recommended installers use
-[`uv`](https://docs.astral.sh/uv/) and install it first when necessary.
+Starting with 0.5.0, the PyPI package is `tau`. It requires Python 3.12 or newer.
+
+**Moving from `tau-ai`?** Confirm that [Tau 0.5.0 or later is available on PyPI](https://pypi.org/project/tau/)
+before removing your old install. Uninstall it with the original package manager
+(`uv tool uninstall tau-ai`, `pipx uninstall tau-ai`, or
+`python -m pip uninstall tau-ai`). Both distributions provide the `tau`
+command and the same Python modules. Your settings and sessions in `~/.tau`
+are preserved. `tau update` alone won't switch package names.
+
+Install with one of:
+
+```bash
+uv tool install tau
+# or
+pipx install tau
+# or
+python -m pip install tau
+```
+
+If you don't have [`uv`](https://docs.astral.sh/uv/), the website installers
+install it for you.
 
 macOS and Linux:
 
@@ -79,23 +97,14 @@ Tau in an isolated tool environment, verify `tau --version`, and report if a
 shell restart is needed. You can [inspect the shell installer](https://twotimespi.dev/install.sh)
 or [PowerShell installer](https://twotimespi.dev/install.ps1) before running it.
 
-Already have a package manager? Install Tau directly:
-
-```bash
-uv tool install tau-ai
-# or
-pipx install tau-ai
-# or
-python -m pip install tau-ai
-```
-
-Then check it worked:
+Check it worked:
 
 ```bash
 tau --version
 ```
 
-Tau is also available on [conda-forge](https://conda-forge.org), and can be installed using [pixi](https://pixi.prefix.dev/latest/#installation):
+On [conda-forge](https://conda-forge.org), the package is still `tau-ai`.
+Install it with [pixi](https://pixi.prefix.dev/latest/#installation):
 
 ```bash
 pixi global install tau-ai

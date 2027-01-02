@@ -38,6 +38,18 @@ the system prompt, the whole tool schema block, and the entire conversation as
 fresh input. In a coding session that is expensive: the tool schemas alone run to
 tens of thousands of tokens and are resent on every tool call.
 
+## Prompt suggestions reuse the conversation's cache
+
+The `suggest_prompt` RPC command asks the active model what the user might send next.
+`AgentHarness.stream_aside` sends the next run's exact request (model, system prompt, tools,
+transcript, session id) plus one final user message, and records nothing. The prefix is the one
+the last reply was generated from, so only that reply and the short instruction are new input.
+
+The thinking level stays the conversation's own, although a suggestion needs little thinking.
+Anthropic, OpenAI and Gemini all document that changing the thinking or effort setting
+invalidates the cached prefix, which costs far more than the thinking saved on one line of
+output. The tools stay in the request for the same reason; a tool call in the answer is ignored.
+
 ## The breakpoint budget
 
 Anthropic rejects a request carrying more than four `cache_control` markers, and

@@ -1,5 +1,10 @@
 # Hugging Face automatic route failover
 
+> Historical note: issue #819 replaced sticky automatic routes with non-sticky
+> routing. See `hugging-face-non-sticky-automatic-routing.md` for current
+> behavior. Fixed-route and legacy compatibility details below remain useful,
+> but automatic pinning and session-level route failover no longer run.
+
 ## What changed
 
 Tau now distinguishes two session-scoped Hugging Face routing modes:
